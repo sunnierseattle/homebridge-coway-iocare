@@ -1,5 +1,7 @@
 import { CowayAuthError, CowayError, PasswordExpiredError, RateLimitedError } from './errors.js';
-import { CLIENT_ID, CLIENT_NAME, Endpoint, TOKEN_TTL_MS, USER_AGENT } from './settings.js';
+import {
+  CLIENT_ID, CLIENT_NAME, Endpoint, REQUEST_TIMEOUT_MS, TOKEN_TTL_MS, USER_AGENT,
+} from './settings.js';
 
 export interface Tokens {
   accessToken: string;
@@ -92,6 +94,7 @@ export interface LoginOptions {
 
 async function exchange(body: Record<string, string>, path: string): Promise<Tokens> {
   const res = await fetch(`${Endpoint.BASE}${path}`, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -140,6 +143,7 @@ export async function login(
   }).toString();
 
   const pageRes = await fetch(authUrl, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     headers: {
       'user-agent': USER_AGENT,
       accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -157,6 +161,7 @@ export async function login(
   }
 
   const submitRes = await fetch(loginUrl, {
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     method: 'POST',
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
@@ -186,6 +191,7 @@ export async function login(
       // The same form the IoCare app submits for "change next time". The field
       // set matches cowayaio's and homebridge-airmega-iocare's.
       finalRes = await fetch(skipUrl, {
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         method: 'POST',
         headers: {
           'content-type': 'application/x-www-form-urlencoded',

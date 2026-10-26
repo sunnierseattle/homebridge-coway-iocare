@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { CookieJar, findFormAction, decodeEntities, detectLoginProblem, login } from './cowayAuth.js';
+import { CookieJar, findFormAction, decodeEntities, detectLoginProblem, login, refresh } from './cowayAuth.js';
 import { CowayAuthError, PasswordExpiredError } from './errors.js';
 
 describe('CookieJar', () => {
@@ -118,6 +118,33 @@ describe('login', () => {
       .mockResolvedValueOnce(loginPage)
       .mockResolvedValueOnce(passwordChangePage));
     await expect(login('u', 'p', { skipPasswordChange: false })).rejects.toThrow(PasswordExpiredError);
+  });
+
+  // A hung login never settles, so the poll waiting on it never finishes and
+  // every later poll is skipped: the purifier goes No Response with nothing logged.
+  it('sets a timeout on every login request, so a hung connection cannot stall polling', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(loginPage)
+      .mockResolvedValueOnce(passwordChangePage)
+      .mockResolvedValueOnce(redirectWithCode)
+      .mockResolvedValueOnce(tokenResponse);
+    vi.stubGlobal('fetch', fetch);
+
+    await login('u', 'p', { skipPasswordChange: true });
+
+    expect(fetch).toHaveBeenCalledTimes(4);
+    for (const [, init] of fetch.mock.calls) {
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+    }
+  });
+
+  it('sets a timeout on token refresh', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(tokenResponse);
+    vi.stubGlobal('fetch', fetch);
+
+    await refresh('r');
+
+    expect(fetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
   });
 
   it('does not loop if Coway asks again after the deferral', async () => {

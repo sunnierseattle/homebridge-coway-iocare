@@ -50,6 +50,9 @@ export const Mode = {
 export const TOKEN_TTL_MS = 60 * 60 * 1000;
 export const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
+/** Every Coway request, login included. A hung connection would otherwise stall the poll loop indefinitely. */
+export const REQUEST_TIMEOUT_MS = 15_000;
+
 /** Default seconds between cloud polls. Each poll is several HTTPS round-trips. */
 export const DEFAULT_POLL_INTERVAL_S = 60;
 export const MIN_POLL_INTERVAL_S = 30;

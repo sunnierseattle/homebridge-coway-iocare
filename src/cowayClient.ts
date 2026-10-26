@@ -11,6 +11,7 @@ import {
   APP_VERSION,
   Endpoint,
   PURIFIER_CATEGORY,
+  REQUEST_TIMEOUT_MS,
   TOKEN_REFRESH_MARGIN_MS,
   USER_AGENT,
 } from './settings.js';
@@ -49,8 +50,6 @@ function agrees(readings: FilterReading[], statusPage: { pre?: number; max2?: nu
   return close(pre, statusPage.pre) && close(main, statusPage.max2);
 }
 
-/** A hung connection would otherwise stall the poll loop indefinitely. */
-const REQUEST_TIMEOUT_MS = 15_000;
 /** Retries after the first attempt, for server errors and dropped connections. */
 const MAX_RETRIES = 2;
 const RETRY_BASE_MS = 1_000;
