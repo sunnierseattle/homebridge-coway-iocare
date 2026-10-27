@@ -2,6 +2,15 @@
 
 Each release is described here first; `npm version` and the release workflow refuse to release a version without its section. Releases before v1.3.0: see the [GitHub releases](https://github.com/sunnierseattle/homebridge-coway-iocare/releases).
 
+## v1.4.1 — Fix purifier stuck on No Response
+
+### Fixed
+
+- **The purifier no longer gets stuck on No Response while the IoCare+ app still works.** A sign-in or token-refresh request to Coway that never got an answer could stall the plugin indefinitely: it stopped polling, commands from Home timed out, and nothing was logged. Sign-in requests now time out after 15 seconds like every other Coway request, so a stall shows up as a failed poll in the log and the next poll retries.
+
+If your purifier is stuck on No Response now, restart Homebridge after updating.
+
+
 ## v1.4.0 — Sleep on the speed slider
 
 ### Sleep is now on the speed slider
