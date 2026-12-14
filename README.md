@@ -20,7 +20,7 @@ separates what has been proven from what has only been implemented.
 
 | Model | Model code | What was tested |
 |---|---|---|
-| **Airmega 400S** | `AP-2015E` / `02EUZ` | Discovery, status, fan, power, modes, filters (both sources), air quality, control round-trip — all against real hardware. |
+| **Airmega 400S** | `AP-2015E` / `02EUZ` | Discovery, status, fan, power, modes, panel light, filters, air quality, control round-trip — all against real hardware, through Coway's JSON API. |
 
 ### Compatible, not verified
 
@@ -30,7 +30,7 @@ one. If you own one of these, please report back.
 | Model | Expected to work | Caveats |
 |---|---|---|
 | Airmega 300S / 400 (`AP-1521E`, `AP-1515G`) | Full | Same attribute set and filter layout as the 400S. |
-| Airmega 250S (`AP-1719A`, `AP-1720G`) | Full | The panel light uses the inverted convention, which the plugin reads from the device's own control list, or failing that its product name. Coway's filter endpoint is unfinished for this model, so filter life comes from sensors instead. Rapid mode needs `exposeModeSwitches`. |
+| Airmega 250S (`AP-1719A`, `AP-1720G`) | Full | The panel light uses the inverted convention, which the plugin takes from the model, or detects from the values it sees. Coway's filter endpoint has been unfinished for this model, and the JSON API has no other source of filter life, so filter tiles may not appear. Rapid mode needs `exposeModeSwitches`. |
 | Airmega IconS (`AP-1722B`) | Light is approximate | Same inverted convention as the 250S. Its "half off" light state is reported as on, since HomeKit has only a boolean. |
 | Airmega AP-1512HHS | Full | Eco mode needs `exposeModeSwitches`. |
 | UK / EU models | Untested | Model codes `02FMG` (UK), `02FMF` / `02FWN` (EU). Every request currently uses Coway's US region, and no UK or EU account has tried it. Their third *odor* filter is published automatically when present. |
@@ -43,20 +43,17 @@ one. If you own one of these, please report back.
 
 ### How the adaptation works
 
-- **Filters.** Read from Coway's supplies endpoint where it works, falling back
-  to the status page's sensor attributes where it does not. A filter the device
-  never reports is simply not published, rather than shown at a reassuring and
-  wrong 100%.
+- **Filters.** Read from Coway's supplies endpoint. A filter the device never
+  reports is simply not published, rather than shown at a reassuring and wrong
+  100%, and neither is one Coway marks as not applicable.
 - **Pollutants.** PM10 and PM2.5 appear only once the device reports a reading,
   for the same reason — a constant `0` would read as pristine air.
-- **Odor filter.** Published automatically on models that report attribute `0013`.
+- **Odor filter.** Published automatically when the supplies list includes one (an odor, deodorization or carbon filter).
 - **Panel light.** Coway uses attribute `0007` under two contradictory
   conventions: on the 400S `2` is on, while on the 250S and IconS it is an enum
   where `0` is on and `2` is off. Readings of `0` and `2` are valid under both
-  and cannot be told apart from a reading alone. The status page also lists the
-  values each control accepts, though, and which value is named *OFF* settles
-  it. Failing that, the plugin goes by Coway's product name, then the model
-  code; an unrecognised model starts on the 400S convention and switches if it
+  and cannot be told apart from a reading alone, so the plugin goes by Coway's
+  product name, then the model code; an unrecognised model starts on the 400S convention and switches if it
   ever sees a `1` or `3`, which only the enum convention produces.
   `lightConvention` overrides all of it.
 - **Modes.** HomeKit's air purifier has only Auto and Manual. Night (Sleep) is
@@ -77,18 +74,12 @@ Two consequences to weigh before installing:
 **Control requires internet.** A LAN-only or internet-isolated Homebridge cannot
 reach the purifier at all. If your WAN is down, so is this plugin.
 
-**State is scraped, not queried.** Coway publishes no status JSON endpoint — this
-was verified by probing both IoCare API hosts across every plausible path, all of
-which return 404. The only machine-readable copy of device state is a payload
-embedded in the page the IoCare app renders inside a webview. This plugin parses
-that payload.
-
-That is genuinely brittle, and it is worth being honest about: a Coway front-end
-change can break status reads. The plugin is written to **fail loudly** if that
-happens rather than degrade quietly, because a silent empty state would look
-exactly like a purifier that had switched itself off. If you see
-`No status payload found in the IoCare page` in your log, that is this failing,
-and the fix lives in `src/purifierState.ts`.
+**State comes from Coway's documented JSON API.** Status, air quality and filter
+life are read from the endpoints Coway documents for third-party integrations.
+Earlier versions parsed the page the IoCare app shows in a webview, which Coway
+asks integrations not to do. The plugin still **fails loudly** when Coway answers
+with an error code instead of data, because a silent empty state would look
+exactly like a purifier that had switched itself off.
 
 ## HomeKit services
 
@@ -101,8 +92,7 @@ and the fix lives in `src/purifierState.ts`.
 | **Switch** ×1–3 | Night / Rapid / Eco, whichever the model supports — optional, disabled by default. Night is also the slider's lowest step; the switch gives it a name and an automation trigger. |
 
 Each extra tile is named after its function ("Bedroom Pre-Filter"), and a name
-you change in the Home app is kept. The purifier's firmware version appears in
-its accessory details. A purifier Coway reports as offline shows No Response
+you change in the Home app is kept. A purifier Coway reports as offline shows No Response
 rather than its last known state.
 
 ### Mapping notes
@@ -193,7 +183,7 @@ Read this section before opening an issue about login failures.
   response or a rejected password, rather than retrying into a block. Fix the
   password or wait out the block, then restart Homebridge.
 - **Polling costs several cloud requests per device per tick.** Filter life is
-  read at most every 30 minutes, and the 30-second poll floor exists to protect
+  read at most every 10 minutes, and the 30-second poll floor exists to protect
   your rate budget.
 
 ## Troubleshooting
@@ -208,9 +198,9 @@ The plugin keeps polling, repeats the warning every 30 failures, and logs when
 Coway is reachable again. Startup discovery likewise retries with a growing
 delay, so a Coway outage at boot does not need a restart.
 
-**`No status payload found in the IoCare page`.** Either the session expired
-(the plugin will recover on the next poll) or Coway changed the webview format
-(it will not). Open an issue.
+**`Coway answered F… (…) for /api/v1/…`.** Coway returned an error code instead
+of data. A one-off is usually transient and the next poll recovers. If it
+repeats, open an issue and include the code and path from the log.
 
 **Filters immediately show "change filter".** That is usually accurate. Coway
 reports filter life directly; if you have already replaced them, reset the

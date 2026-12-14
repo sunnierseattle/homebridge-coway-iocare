@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CowayClient } from './cowayClient.js';
-import { CowayAuthError, PasswordExpiredError, RateLimitedError } from './errors.js';
+import { CowayAuthError, PasswordExpiredError, RateLimitedError, ServerMaintenanceError } from './errors.js';
 import { TOKEN_REFRESH_MARGIN_MS } from './settings.js';
 
 const tokens = (expiresInMs: number) => ({
@@ -181,9 +181,9 @@ describe('CowayClient requests', () => {
     expect(fetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
   });
 
-  it('reads filter supplies at most every 30 minutes, not on every poll', async () => {
+  it('reads filter supplies at most every 10 minutes, not on every poll', async () => {
     vi.useFakeTimers();
-    const supplies = json(200, { data: { suppliesList: [{ supplyNm: 'Pre-Filter', filterRemain: 80 }] } });
+    const supplies = json(200, { code: 'S1000', data: { suppliesList: [{ supplyNm: 'Pre-Filter', filterRemain: 80 }] } });
     const fetch = vi.fn().mockResolvedValue(supplies);
     vi.stubGlobal('fetch', fetch);
     const { client } = makeRequestClient();
@@ -192,27 +192,144 @@ describe('CowayClient requests', () => {
     expect(await client.fetchFilters(device)).toEqual([{ name: 'Pre-Filter', remainPct: 80 }]);
     expect(fetch).toHaveBeenCalledTimes(1);
 
-    vi.advanceTimersByTime(30 * 60 * 1000 + 1);
+    vi.advanceTimersByTime(10 * 60 * 1000 + 1);
     await client.fetchFilters(device);
     expect(fetch).toHaveBeenCalledTimes(2);
     vi.useRealTimers();
   });
 
-  it('re-reads supplies early when the status page shows the filter has changed, e.g. after a reset', async () => {
-    vi.useFakeTimers();
-    const supplies = (pre: number) => json(200, { data: { suppliesList: [
-      { supplyNm: 'Pre-Filter', filterRemain: pre }, { supplyNm: 'Max2 Filter', filterRemain: 94 }] } });
-    const fetch = vi.fn().mockResolvedValueOnce(supplies(0)).mockResolvedValue(supplies(100));
+  it('reads supplies from the official API host, without the webview-only membershipType', async () => {
+    const fetch = vi.fn().mockResolvedValue(json(200, { code: 'S1000', data: { suppliesList: [] } }));
     vi.stubGlobal('fetch', fetch);
     const { client } = makeRequestClient();
 
-    await client.fetchFilters(device, { pre: 0, max2: 94 });
-    await client.fetchFilters(device, { pre: 0, max2: 94 }); // agrees with the cache
-    expect(fetch).toHaveBeenCalledTimes(1);
+    await client.fetchFilters(device);
 
-    const after = await client.fetchFilters(device, { pre: 100, max2: 94 }); // pre-filter reset on the unit
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(after[0]).toEqual({ name: 'Pre-Filter', remainPct: 100 });
-    vi.useRealTimers();
+    const url = new URL(fetch.mock.calls[0][0]);
+    expect(url.origin + url.pathname).toBe('https://iocare.iotsvc.coway.com/api/v1/com/places/P1/devices/S1/supplies');
+    expect(Object.fromEntries(url.searchParams)).toEqual({ membershipYn: 'N', langCd: 'en' });
+  });
+
+  it('drops filters Coway says not to display', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(200, { code: 'S1000', data: { suppliesList: [
+      { supplyNm: 'Pre-Filter', filterRemain: 0, filterRemainStatus: 'REPLACE_IMMEDIATELY' },
+      { supplyNm: 'Max2 Filter', filterRemain: 81, filterRemainStatus: 'AVAILABLE' },
+      { supplyNm: 'Odor Filter', filterRemain: 0, filterRemainStatus: 'NONE' },
+      { supplyNm: 'Other', filterRemain: 0, filterRemainStatus: 'UNAVAILABLE' },
+    ] } })));
+    const { client } = makeRequestClient();
+
+    expect(await client.fetchFilters(device)).toEqual([
+      { name: 'Pre-Filter', remainPct: 0 }, { name: 'Max2 Filter', remainPct: 81 }]);
+  });
+});
+
+describe('CowayClient JSON API', () => {
+  const device = {
+    deviceSerial: 'S1', nickname: 'Bedroom', placeId: 'P1', modelCode: 'M', productModel: 'AP-2015E',
+  };
+  const reply = (body: unknown, status = 200) => ({
+    ok: status >= 200 && status < 300, status, json: async () => body,
+  });
+  /** Answer each request by the path it asks for. */
+  const route = (table: Record<string, unknown>) => vi.fn(async (url: string | URL) => {
+    const path = new URL(url).pathname;
+    const key = Object.keys(table).find((k) => path.endsWith(k));
+    return key ? reply(table[key]) : reply({ code: 'E9000' }, 404);
+  });
+  const ok = (data: unknown) => ({ code: 'S1000', message: 'OK', data });
+
+  function makeClient() {
+    const deps = {
+      login: vi.fn().mockResolvedValue(tokens(60 * 60 * 1000)),
+      refresh: vi.fn(),
+      sleep: vi.fn().mockResolvedValue(undefined),
+    };
+    return new CowayClient('u', 'p', deps);
+  }
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reads state from the status, iaq-info and supplies endpoints, not the webview', async () => {
+    const fetch = route({
+      '/com/devices/S1/status': ok({ statusInfo: { attributes: { '0001': 1, '0002': 2, '0003': 0, '0007': 2 } } }),
+      '/air/devices/S1/iaq-info': ok({ pmType: 'pm10', iaqValue: 12, iaqGrade: 2, iaqList: [] }),
+      '/supplies': ok({ suppliesList: [{ supplyNm: 'Pre-Filter', filterRemain: 40, filterRemainStatus: 'AVAILABLE' }] }),
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    const s = await makeClient().readState(device);
+
+    expect(s).toMatchObject({ isOn: true, nightMode: true, lightRaw: 2, online: true, aqGrade: 2, pm10: 12, preFilterPct: 40 });
+    for (const [url, init] of fetch.mock.calls as unknown as [string, RequestInit][]) {
+      expect(new URL(url).host).toBe('iocare.iotsvc.coway.com');
+      expect((init.headers as Record<string, string>).region).toBe('NUS');
+    }
+  });
+
+  it('asks iaq-info for the region', async () => {
+    const fetch = route({
+      '/status': ok({ statusInfo: { attributes: {} } }), '/iaq-info': ok({}), '/supplies': ok({ suppliesList: [] }),
+    });
+    vi.stubGlobal('fetch', fetch);
+    await makeClient().readState(device);
+    const iaqUrl = fetch.mock.calls.map(([u]) => new URL(u)).find((u) => u.pathname.endsWith('/iaq-info'))!;
+    expect(iaqUrl.searchParams.get('region')).toBe('NUS');
+  });
+
+  it('reports the device offline when iaq-info answers F1014', async () => {
+    vi.stubGlobal('fetch', route({
+      '/status': ok({ statusInfo: { attributes: { '0001': 1 } } }),
+      '/iaq-info': { code: 'F1014', message: 'Device offline' },
+      '/supplies': ok({ suppliesList: [] }),
+    }));
+    const s = await makeClient().readState(device);
+    expect(s.online).toBe(false);
+    expect(s.aqGrade).toBeUndefined();
+  });
+
+  it('still returns power and mode when only iaq-info fails', async () => {
+    vi.stubGlobal('fetch', route({
+      '/status': ok({ statusInfo: { attributes: { '0001': 1, '0002': 1 } } }),
+      '/iaq-info': { code: 'F1021', message: 'No permission' },
+      '/supplies': ok({ suppliesList: [] }),
+    }));
+    const s = await makeClient().readState(device);
+    expect(s).toMatchObject({ isOn: true, autoMode: true, online: true, aqGrade: undefined });
+  });
+
+  it('treats an HTTP 200 carrying a non-success code as a failure, not as empty state', async () => {
+    // An empty state would look like a purifier that had turned itself off.
+    vi.stubGlobal('fetch', route({
+      '/status': { code: 'F1020', message: 'No permission' },
+      '/iaq-info': ok({}), '/supplies': ok({ suppliesList: [] }),
+    }));
+    await expect(makeClient().readState(device)).rejects.toThrow(/F1020/);
+  });
+
+  it('recognises Coway\'s maintenance code', async () => {
+    vi.stubGlobal('fetch', route({ '/status': { code: 'M1000', message: 'maintenance' } }));
+    await expect(makeClient().readState(device)).rejects.toBeInstanceOf(ServerMaintenanceError);
+  });
+
+  it('rejects a command Coway answered with a non-success code', async () => {
+    vi.stubGlobal('fetch', route({ '/control-status': { code: 'F1020', message: 'No permission' } }));
+    await expect(makeClient().control(device, '0007', '2')).rejects.toThrow(/F1020/);
+  });
+
+  it('accepts a command Coway answered with S1000', async () => {
+    vi.stubGlobal('fetch', route({ '/control-status': ok({ requestId: 'r1' }) }));
+    await expect(makeClient().control(device, '0007', '2')).resolves.toBeUndefined();
+  });
+
+  it('lists places with the host\'s real time zone, since Coway may create a place from it', async () => {
+    const fetch = route({
+      '/com/my-info': ok({ memberInfo: { countryCode: 'US' } }),
+      '/com/places': ok({ content: [] }),
+    });
+    vi.stubGlobal('fetch', fetch);
+    await makeClient().listPurifiers();
+    const places = fetch.mock.calls.map(([u]) => new URL(u)).find((u) => u.pathname.endsWith('/com/places'))!;
+    expect(places.searchParams.get('timezoneId')).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
   });
 });
