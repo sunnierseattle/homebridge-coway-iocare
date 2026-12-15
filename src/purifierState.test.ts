@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  extractStatusPayload,
   parsePurifierState,
   toAirQuality,
   toRotationSpeed,
@@ -11,169 +10,14 @@ import {
   lightCommand,
   detectLightConvention,
   commandsFor,
-  toFirmwareRevision,
 } from './purifierState.js';
 
-describe('extractStatusPayload', () => {
-  const wrap = (obj: unknown) =>
-    `<html><script>self.x=1</script><script>${JSON.stringify(obj)}</script></html>`;
-
-  const page = {
-    children: [
-      'some-string-child',
-      {
-        coreData: [{ data: { sensorInfo: { attributes: { '0002': 12, '0011': 40 } } } }],
-        deviceStatusData: { data: { statusInfo: { attributes: { '0001': 1, '0002': 2 } } } },
-        deviceModule: {
-          data: { content: { deviceModuleDetailInfo: { wifiConnected: true, airStatusInfo: { iaqGrade: 2 } } } },
-        },
-      },
-    ],
-  };
-
-  it('pulls status, sensor and network blocks out of the webview page', () => {
-    const out = extractStatusPayload(wrap(page));
-    expect(out.status).toEqual({ '0001': 1, '0002': 2 });
-    expect(out.sensor).toEqual({ '0002': 12, '0011': 40 });
-    expect(out.network.wifiConnected).toBe(true);
-    expect(out.iaqGrade).toBe(2);
-  });
-
-  it('ignores script tags that do not carry the sensor payload', () => {
-    const noisy = `<script>window.a={}</script>${wrap(page)}`;
-    expect(extractStatusPayload(noisy).status).toEqual({ '0001': 1, '0002': 2 });
-  });
-
-  it('reads the MCU firmware version from the device\'s version list', () => {
-    const withVersions = structuredClone(page);
-    (withVersions.children[1] as { coreData: unknown[] }).coreData.unshift({ data: { versions: [
-      { category: 'FIRMWARE', type: 'WIFI', currentVersion: '4889' },
-      { category: 'FIRMWARE', type: 'MCU', currentVersion: 'V1.0.0.2' },
-    ] } });
-    expect(extractStatusPayload(wrap(withVersions)).firmware).toBe('V1.0.0.2');
-  });
-
-  it('throws a typed error when the page has no payload, rather than returning junk', () => {
-    expect(() => extractStatusPayload('<html><body>logged out</body></html>')).toThrow(/payload/i);
-  });
-});
-
-describe('extractStatusPayload — streamed (RSC flight) pages', () => {
-  // The shape Coway has served since September 2026: the device object sits
-  // deep in a React element tree, in one row of a flight stream.
-  const device = {
-    coreData: [
-      { data: { weather: {} } },
-      { data: { sensorInfo: { requestId: '', attributes: { '0007': 890, '0011': 73, '0012': 58 } } } },
-    ],
-    deviceStatusData: { data: { statusInfo: { attributes: { '0001': 1, '0002': 2, '0003': 0, '0007': 2 } } } },
-    deviceModule: {
-      data: { content: { deviceModuleDetailInfo: { wifiConnected: true, airStatusInfo: { iaqGrade: 1 } } } },
-    },
-  };
-  const deviceRow = JSON.stringify(['$', 'div', null, { children: [null, 'x', false, device] }]);
-  // Real pages carry other JSON rows around the device row, so no single
-  // brace-delimited slice of the stream is valid JSON.
-  const before = '0:{"P":null,"b":"build-id"}\n1:"$Sreact.fragment"\n';
-  const after = '8:[["$","meta","0",{"name":"viewport"}]]\n';
-
-  /** Emit a flight stream as Next.js does: rows concatenated, then cut into push() scripts. */
-  const page = (stream: string, cuts: number[] = []) => {
-    const bounds = [0, ...cuts, stream.length];
-    const pushes = bounds.slice(1).map((end, i) =>
-      `<script>self.__next_f.push(${JSON.stringify([1, stream.slice(bounds[i], end)])})</script>`);
-    return `<html><script>(self.__next_f=self.__next_f||[]).push([0])</script>${pushes.join('')}</html>`;
-  };
-
-  /** A text row: length-prefixed in UTF-8 bytes, with no trailing newline. */
-  const textRow = (id: string, text: string) =>
-    `${id}:T${Buffer.byteLength(text, 'utf8').toString(16)},${text}`;
-
-  it('reads the device row out of a flight stream', () => {
-    const out = extractStatusPayload(page(`${before}7:${deviceRow}\n${after}`));
-    expect(out.status).toEqual({ '0001': 1, '0002': 2, '0003': 0, '0007': 2 });
-    expect(out.sensor).toEqual({ '0007': 890, '0011': 73, '0012': 58 });
-    expect(out.network.wifiConnected).toBe(true);
-    expect(out.iaqGrade).toBe(1);
-  });
-
-  it('steps over a text row by its length, since it ends without a newline', () => {
-    // Coway embeds the access token as a text row directly before other rows.
-    // Splitting on newlines would glue the two together and break JSON parsing.
-    const stream = `${before}${textRow('22', 'eyJhbGciOi.token.sig')}7:${deviceRow}\n${after}`;
-    expect(extractStatusPayload(page(stream)).status['0001']).toBe(1);
-  });
-
-  it('measures text rows in bytes, not characters', () => {
-    const stream = `${before}${textRow('22', 'Température °C — 청정기')}7:${deviceRow}\n${after}`;
-    expect(extractStatusPayload(page(stream)).iaqGrade).toBe(1);
-  });
-
-  it('reassembles rows that span several push() chunks', () => {
-    const stream = `${before}7:${deviceRow}\n${after}`;
-    const out = extractStatusPayload(page(stream, [5, 40, 120]));
-    expect(out.sensor['0011']).toBe(73);
-  });
-
-  it('fails loudly when the device row is not valid JSON', () => {
-    expect(() => extractStatusPayload(page('7:{"sensorInfo": oops}\n'))).toThrow(/parse/i);
-  });
-});
-
-describe('device capabilities', () => {
-  const setting = (settingValue: number, settingName: string) => ({ settingName, settingValue });
-  const pageWith = (controls: unknown[] | undefined, productName?: string) => `<script>${JSON.stringify({
-    coreData: [
-      { data: { sensorInfo: { attributes: {} } } },
-      ...(controls ? [{ data: { content: { controlStatesSupported: { attributes: controls } } } }] : []),
-    ],
-    deviceStatusData: { data: { statusInfo: { attributes: {} } } },
-    ...(productName ? { baseInfoForModelCodeData: { deviceInfo: { productName } } } : {}),
-  })}</script>`;
-  const caps = (html: string) => parsePurifierState(extractStatusPayload(html)).capabilities;
-
-  it('reads a 400S: Night is its only extra mode, and its light is plain on/off', () => {
-    // As captured from a live 400S on 2026-10-02.
-    const out = caps(pageWith([
-      { itemId: '0002', settings: [setting(1, '자동'), setting(2, '정음'), setting(4, '스마트케넥트')] },
-      { itemId: '0007', settings: [setting(0, 'OFF'), setting(2, '2단')] },
-    ], 'Airmega 400S'));
-    expect(out).toEqual({ productName: 'Airmega 400S', modes: ['night'], light: 'onOff' });
-  });
-
-  it('recognises the inverted light enum from its extra values', () => {
-    const out = caps(pageWith([
-      { itemId: '0002', settings: [setting(1, 'auto'), setting(2, 'night'), setting(5, 'rapid')] },
-      { itemId: '0007', settings: [setting(0, 'ON'), setting(1, 'AQI OFF'), setting(2, 'OFF'), setting(3, 'HALF')] },
-    ]));
-    expect(out).toMatchObject({ modes: ['night', 'rapid'], light: 'mode' });
-  });
-
-  it('recognises the inverted light from where OFF sits, even without the extra values', () => {
-    const out = caps(pageWith([{ itemId: '0007', settings: [setting(0, 'ON'), setting(2, 'OFF')] }]));
-    expect(out.light).toBe('mode');
-  });
-
-  it('leaves capabilities unknown when the page does not list them', () => {
-    expect(caps(pageWith(undefined))).toEqual({ productName: undefined, modes: undefined, light: undefined });
-  });
-});
-
-describe('toFirmwareRevision', () => {
-  it.each([
-    ['V1.0.0.2', '1.0.0'], ['1.2', '1.2'], ['v10.4.1', '10.4.1'], ['4889', '4889'],
-    ['beta', undefined], [undefined, undefined],
-  ])('turns %s into HomeKit\'s dotted-number form (%s)', (raw, expected) => {
-    expect(toFirmwareRevision(raw)).toBe(expected);
-  });
-});
-
 describe('parsePurifierState', () => {
+  // Shaped like a live 400S's /status attributes and iaq-info data (2026-12-13).
   const base = {
-    status: { '0001': 1, '0002': 2, '0003': 0, '0007': 0, '0024': 1 },
-    sensor: { '0002': 25, '0007': 48, '0011': 100, '0012': 100 },
-    network: { wifiConnected: true },
-    iaqGrade: 1,
+    status: { '0001': 1, '0002': 2, '0003': 0, '0007': 0, '0008': 0, '000A': 2, '0024': 1 },
+    iaq: { pmType: 'pm10', iaqValue: 25, iaqGrade: 1, iaqList: [] },
+    online: true,
   };
 
   it('decodes power, mode flags and lock', () => {
@@ -185,6 +29,11 @@ describe('parsePurifierState', () => {
     expect(s.lightRaw).toBe(0);
     expect(isLightOn(s.lightRaw, 'onOff')).toBe(false);
     expect(s.buttonLock).toBe(true);
+  });
+
+  it('accepts attribute values sent as strings, which the API allows on some models', () => {
+    const s = parsePurifierState({ ...base, status: { '0001': '1', '0002': '1', '0003': '3', '0007': '2' } });
+    expect(s).toMatchObject({ isOn: true, autoMode: true, fanSpeed: 3, lightRaw: 2 });
   });
 
   it('reports the raw fan level, leaving night mode to its own flag', () => {
@@ -207,17 +56,29 @@ describe('parsePurifierState', () => {
     expect(parsePurifierState({ ...base, status: { ...base.status, '0002': 5 } }).autoMode).toBe(false);
   });
 
-  it('converts filter sensor readings from "used" to "remaining" percent', () => {
-    // Coway reports consumption; HomeKit's FilterLifeLevel wants life left.
-    const s = parsePurifierState({ ...base, sensor: { ...base.sensor, '0011': 100, '0012': 30 } });
-    expect(s.preFilterPct).toBe(0);
-    expect(s.max2Pct).toBe(70);
+  it('carries the online flag through', () => {
+    expect(parsePurifierState(base).online).toBe(true);
+    expect(parsePurifierState({ ...base, online: false }).online).toBe(false);
   });
 
-  it('leaves filter percentages undefined when the sensor omits them', () => {
-    const s = parsePurifierState({ ...base, sensor: { '0002': 5 } });
-    expect(s.preFilterPct).toBeUndefined();
-    expect(s.max2Pct).toBeUndefined();
+  it('reads the overall air quality grade and its PM reading', () => {
+    expect(parsePurifierState(base)).toMatchObject({ aqGrade: 1, pm10: 25, pm25: undefined });
+  });
+
+  it('finds readings for other sensors in iaqList', () => {
+    const s = parsePurifierState({ ...base, iaq: {
+      pmType: 'pm25', iaqValue: 8, iaqGrade: 2, iaqList: [{ pmType: 'pm10', iaqValue: 14 }, { pmType: 'humid', iaqValue: 40 }],
+    } });
+    expect(s).toMatchObject({ aqGrade: 2, pm25: 8, pm10: 14 });
+  });
+
+  it('leaves air quality unknown when iaq-info returned nothing', () => {
+    expect(parsePurifierState({ ...base, iaq: undefined })).toMatchObject({ aqGrade: undefined, pm10: undefined });
+  });
+
+  it('reports no capabilities, since the JSON API does not list them', () => {
+    // The accessory falls back to its per-model table when the device says nothing.
+    expect(parsePurifierState(base).capabilities).toEqual({});
   });
 });
 
@@ -269,46 +130,32 @@ describe('toAirQuality', () => {
   });
 });
 
-describe('filter life, across the sources different models populate', () => {
-  const payload = (sensor: Record<string, number>) => ({
-    status: { '0001': 1, '0002': 1 },
-    sensor,
-    network: { wifiConnected: true },
-    iaqGrade: 1,
-  });
+describe('filter life, from Coway\'s supplies endpoint', () => {
+  const snapshot = { status: { '0001': 1, '0002': 1 }, online: true };
 
-  it('prefers Coway\'s supplies endpoint when it returns readings', () => {
-    const s = parsePurifierState(payload({ '0011': 100, '0012': 100 }), [
-      { name: 'Pre-Filter', remainPct: 62 },
-      { name: 'Max2', remainPct: 41 },
-    ]);
-    expect(s.preFilterPct).toBe(62);
-    expect(s.max2Pct).toBe(41);
-  });
-
-  it('falls back to sensor attributes when the endpoint returns nothing', () => {
-    // The 250S has no working supplies endpoint yet, so sensors are all it has.
-    const s = parsePurifierState(payload({ '0011': 30, '0012': 20 }), []);
-    expect(s.preFilterPct).toBe(70);
-    expect(s.max2Pct).toBe(80);
-  });
-
-  it('reports the odor filter that UK and EU models carry', () => {
-    const s = parsePurifierState(payload({ '0011': 10, '0013': 25 }));
-    expect(s.odorFilterPct).toBe(75);
-  });
-
-  it('leaves the odor filter undefined on models without one', () => {
-    expect(parsePurifierState(payload({ '0011': 10 })).odorFilterPct).toBeUndefined();
-  });
-
-  it('matches the pre-filter by name and treats any other supply as the main filter', () => {
-    const s = parsePurifierState(payload({}), [
-      { name: 'Max2', remainPct: 55 },
+  it('matches the pre-filter by name and treats the other supply as the main filter', () => {
+    const s = parsePurifierState(snapshot, [
+      { name: 'Max2 Filter', remainPct: 55 },
       { name: 'Pre-Filter', remainPct: 90 },
     ]);
     expect(s.preFilterPct).toBe(90);
     expect(s.max2Pct).toBe(55);
+  });
+
+  it('reports the odor filter that UK and EU models carry, without mistaking it for the main filter', () => {
+    const s = parsePurifierState(snapshot, [
+      { name: 'Pre-Filter', remainPct: 90 },
+      { name: 'Deodorization Filter', remainPct: 75 },
+      { name: 'Max2 Filter', remainPct: 55 },
+    ]);
+    expect(s).toMatchObject({ preFilterPct: 90, max2Pct: 55, odorFilterPct: 75 });
+  });
+
+  it('leaves every filter undefined when the endpoint returned nothing', () => {
+    // Undefined lets the accessory omit the service rather than claim 100%.
+    expect(parsePurifierState(snapshot, [])).toMatchObject(
+      { preFilterPct: undefined, max2Pct: undefined, odorFilterPct: undefined });
+    expect(parsePurifierState(snapshot).max2Pct).toBeUndefined();
   });
 });
 

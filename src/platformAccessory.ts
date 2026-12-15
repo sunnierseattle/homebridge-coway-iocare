@@ -343,11 +343,6 @@ export class AirmegaAccessory {
           + ` supports ${this.describeModes()}; light convention "${this.lightConvention}".`);
       }
 
-      if (s.firmware) {
-        this.accessory.getService(this.platform.Service.AccessoryInformation)
-          ?.updateCharacteristic(Characteristic.FirmwareRevision, s.firmware);
-      }
-
       // A value only the enum convention can produce settles the ambiguity.
       const detected = detectLightConvention(s.lightRaw);
       if (detected && detected !== this.lightConvention) {

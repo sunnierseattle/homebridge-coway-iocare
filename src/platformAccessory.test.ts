@@ -147,13 +147,6 @@ describe('AirmegaAccessory naming', () => {
     const { purifier } = makeAccessory();
     expect(purifier.isPrimaryService).toBe(true);
   });
-
-  it('reports the purifier\'s firmware version', async () => {
-    const { airmega, accessory } = makeAccessory({ readState: () => Promise.resolve(state({ firmware: '1.0.0' })) });
-    await airmega.refresh();
-    const info = accessory.getService(hap.Service.AccessoryInformation)!;
-    expect(info.getCharacteristic(hap.Characteristic.FirmwareRevision).value).toBe('1.0.0');
-  });
 });
 
 describe('AirmegaAccessory per-model capabilities', () => {

@@ -5,12 +5,12 @@ import {
   CowayAuthError, CowayError, PasswordExpiredError, RateLimitedError, ServerMaintenanceError,
 } from './errors.js';
 import {
-  extractStatusPayload, parsePurifierState, type FilterReading, type PurifierState,
+  parsePurifierState, type FilterReading, type IaqInfo, type PurifierState,
 } from './purifierState.js';
 import {
-  APP_VERSION,
   Endpoint,
   PURIFIER_CATEGORY,
+  REGION,
   REQUEST_TIMEOUT_MS,
   TOKEN_REFRESH_MARGIN_MS,
   USER_AGENT,
@@ -20,8 +20,7 @@ export interface PurifierDevice {
   deviceSerial: string;
   nickname: string;
   placeId: string;
-  /** Short internal code (e.g. "02EUZ"). The webview URL keys off this, not the
-   *  marketing model number — using the wrong one yields a page with no data. */
+  /** Short internal code (e.g. "02EUZ"). */
   modelCode: string;
   /** Marketing model, e.g. "AP-2015E". Shown in HomeKit's accessory details. */
   productModel: string;
@@ -38,23 +37,27 @@ interface ClientDeps {
   sleep: (ms: number) => Promise<void>;
 }
 
-/**
- * Whether cached supplies still match the status page's filter readings. A
- * difference beyond rounding means the filter changed (a clean or a reset), so
- * the cache is stale. An unreported reading is no evidence either way.
- */
-function agrees(readings: FilterReading[], statusPage: { pre?: number; max2?: number }): boolean {
-  const pre = readings.find((f) => /pre-?filter/i.test(f.name))?.remainPct;
-  const main = readings.find((f) => !/pre-?filter/i.test(f.name))?.remainPct;
-  const close = (a?: number, b?: number) => a === undefined || b === undefined || Math.abs(a - b) <= 1;
-  return close(pre, statusPage.pre) && close(main, statusPage.max2);
-}
-
 /** Retries after the first attempt, for server errors and dropped connections. */
 const MAX_RETRIES = 2;
 const RETRY_BASE_MS = 1_000;
-/** Filter life moves by days, not minutes; no need to ask on every poll. */
-const SUPPLIES_TTL_MS = 30 * 60 * 1000;
+/**
+ * Filter life moves by days, so supplies need not be read on every poll. Short
+ * enough that a filter reset on the unit shows within minutes: the status
+ * endpoint carries no filter readings that could flag the change sooner.
+ */
+const SUPPLIES_TTL_MS = 10 * 60 * 1000;
+
+/** Coway's envelope `code` for success; anything else carries no data. */
+const OK = 'S1000';
+/** Service under maintenance. */
+const MAINTENANCE = 'M1000';
+/** iaq-info's answer for a device that is offline. */
+const DEVICE_OFFLINE = 'F1014';
+/** Supply states Coway says not to display a remaining life for. */
+const HIDDEN_SUPPLY = new Set(['NONE', 'UNAVAILABLE']);
+
+/** The host's IANA zone. Coway creates a default place from it for a user who has none. */
+const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -126,7 +129,7 @@ export class CowayClient {
 
   private authHeaders(token: string): Record<string, string> {
     return {
-      region: 'NUS',
+      region: REGION,
       'content-type': 'application/json',
       accept: '*/*',
       authorization: `Bearer ${token}`,
@@ -173,14 +176,32 @@ export class CowayClient {
     return this.request(url, init(await this.accessToken()));
   }
 
-  private async getJson(url: URL | string): Promise<Json> {
+  /**
+   * A GET returning Coway's `{code, message, data}` envelope, whatever its code.
+   * HTTP failures and maintenance throw; other codes are the caller's to read.
+   */
+  private async getEnvelope(url: URL | string): Promise<Json> {
     const res = await this.authedRequest(url, (token) => ({ headers: this.authHeaders(token) }));
-    const body = (await res.json()) as Json;
-    if (body?.data && 'maintainInfos' in (body.data as object)) {
+    const body = (await res.json().catch(() => ({}))) as Json;
+    if (body?.code === MAINTENANCE || (body?.data && 'maintainInfos' in (body.data as object))) {
       throw new ServerMaintenanceError('Coway servers are undergoing maintenance.');
     }
     if (!res.ok) {
       throw new CowayError(`Coway returned ${res.status} for ${url}.`);
+    }
+    return body;
+  }
+
+  /**
+   * A GET that must succeed. Coway answers some failures with HTTP 200 and a
+   * non-success code, so the code is checked too: reading `data` regardless
+   * would yield an empty state, which looks like a purifier that turned off.
+   */
+  private async getJson(url: URL | string): Promise<Json> {
+    const body = await this.getEnvelope(url);
+    if (body.code !== undefined && body.code !== OK) {
+      const path = new URL(url).pathname;
+      throw new CowayError(`Coway answered ${body.code} (${body.message ?? 'no message'}) for ${path}.`);
     }
     return body;
   }
@@ -196,7 +217,7 @@ export class CowayClient {
       langCd: 'en',
       pageIndex: '1',
       pageSize: '20',
-      timezoneId: 'UTC',
+      timezoneId: timeZone(),
     }).toString();
     const places = ((await this.getJson(placesUrl)).data?.content ?? []) as Json[];
 
@@ -226,66 +247,59 @@ export class CowayClient {
   }
 
   /**
-   * Read live state. Coway exposes no status JSON endpoint, so this fetches the
-   * page the IoCare app renders in a webview and lifts the embedded payload.
+   * Read live state from Coway's JSON API: the status attributes, then air
+   * quality and filter life. Only the status read is required; the other two
+   * fill in what they can.
    */
   async readState(device: PurifierDevice): Promise<PurifierState> {
-    const url = new URL(`${Endpoint.WEBVIEW}/${device.placeId}/product/${device.modelCode}`);
-    url.search = new URLSearchParams({
-      bottomSlide: 'false', tab: '0', temperatureUnit: 'F', weightUnit: 'oz', gravityUnit: 'lb',
-    }).toString();
+    const statusBody = await this.getJson(`${Endpoint.BASE}/com/devices/${device.deviceSerial}/status`);
+    const status = (statusBody.data?.statusInfo?.attributes ?? {}) as Record<string, number | string>;
 
-    const res = await this.authedRequest(url, (token) => ({
-      headers: {
-        theme: 'light',
-        callingpage: 'product',
-        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        dvcnick: device.nickname,
-        timezoneid: 'UTC',
-        appversion: APP_VERSION,
-        accesstoken: token,
-        'accept-language': 'en-US,en;q=0.9',
-        region: 'NUS',
-        'user-agent': USER_AGENT,
-        srcpath: 'iOS',
-        deviceserial: device.deviceSerial,
-      },
-    }));
-    if (!res.ok) {
-      throw new CowayError(`Coway status page returned ${res.status}.`);
-    }
-    const payload = extractStatusPayload(await res.text());
-    // The status page's own filter readings (percent used) are fresh every poll;
-    // passing them lets a reset on the unit show without waiting out the cache.
-    const used = (key: string) => (typeof payload.sensor[key] === 'number' ? 100 - payload.sensor[key] : undefined);
-    const hint = { pre: used('0011'), max2: used('0012') };
-    return parsePurifierState(payload, await this.fetchFilters(device, hint));
+    const { iaq, online } = await this.readAirQuality(device);
+    return parsePurifierState({ status, iaq, online }, await this.fetchFilters(device));
   }
 
   /**
-   * Filter life from Coway's supplies endpoint. Not every model populates it --
-   * the 250S's is still unfinished -- so a failure here is not fatal; the caller
-   * falls back to the sensor attributes embedded in the status page.
+   * Air quality, which is also where Coway says a device is offline. Any other
+   * failure leaves air quality unknown rather than failing the whole read.
    */
-  async fetchFilters(
-    device: PurifierDevice, statusPage: { pre?: number; max2?: number } = {},
-  ): Promise<FilterReading[]> {
+  private async readAirQuality(device: PurifierDevice): Promise<{ iaq?: IaqInfo; online: boolean }> {
+    const url = new URL(`${Endpoint.BASE}/air/devices/${device.deviceSerial}/iaq-info`);
+    url.search = new URLSearchParams({ region: REGION }).toString();
+    try {
+      const body = await this.getEnvelope(url);
+      if (body.code === DEVICE_OFFLINE) {
+        return { online: false };
+      }
+      return { iaq: body.code === OK ? (body.data as IaqInfo) : undefined, online: true };
+    } catch (err) {
+      if (err instanceof ServerMaintenanceError) {
+        throw err;
+      }
+      return { online: true };
+    }
+  }
+
+  /**
+   * Filter life from Coway's supplies endpoint. Not every model populates it,
+   * so a failure here is not fatal: the filters are reported as unknown.
+   */
+  async fetchFilters(device: PurifierDevice): Promise<FilterReading[]> {
     const cached = this.supplies.get(device.deviceSerial);
-    if (cached && Date.now() - cached.at < SUPPLIES_TTL_MS && agrees(cached.readings, statusPage)) {
+    if (cached && Date.now() - cached.at < SUPPLIES_TTL_MS) {
       return cached.readings;
     }
     const url = new URL(
-      `${Endpoint.PROXY}/com/places/${device.placeId}/devices/${device.deviceSerial}/supplies`,
+      `${Endpoint.BASE}/com/places/${device.placeId}/devices/${device.deviceSerial}/supplies`,
     );
-    url.search = new URLSearchParams({
-      membershipYn: 'N', membershipType: '', langCd: 'en',
-    }).toString();
+    // Coway's guide: always send these two, and never membershipType.
+    url.search = new URLSearchParams({ membershipYn: 'N', langCd: 'en' }).toString();
 
     try {
       const body = await this.getJson(url);
       const list = (body.data?.suppliesList ?? []) as Json[];
       const readings = list
-        .filter((f) => typeof f.filterRemain === 'number')
+        .filter((f) => typeof f.filterRemain === 'number' && !HIDDEN_SUPPLY.has(String(f.filterRemainStatus)))
         .map((f) => ({
           name: String(f.supplyNm ?? ''),
           remainPct: Number(f.filterRemain),
@@ -310,12 +324,17 @@ export class CowayClient {
       }),
     }));
 
-    const body = (await res.json().catch(() => ({}))) as { header?: { error_code?: string; error_text?: string } };
-    const code = body.header?.error_code;
+    // Coway answers {code, message}; an older format carried header.error_code.
+    // Either way an HTTP 200 alone does not mean the command was accepted.
+    const body = (await res.json().catch(() => ({}))) as {
+      code?: string; message?: string; header?: { error_code?: string; error_text?: string };
+    };
+    const code = body.header?.error_code || (body.code !== undefined && body.code !== OK ? body.code : undefined);
     if (!res.ok || code) {
+      const detail = body.header?.error_text ?? body.message ?? '';
       throw new CowayError(
         `Coway rejected ${attribute}=${value} for ${device.nickname}` +
-          (code ? `: ${code} ${body.header?.error_text ?? ''}` : ` (HTTP ${res.status})`),
+          (code ? `: ${code} ${detail}`.trimEnd() : ` (HTTP ${res.status})`),
       );
     }
   }

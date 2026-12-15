@@ -8,16 +8,17 @@ export const PLUGIN_NAME = 'homebridge-coway-iocare';
 export const Endpoint = {
   OAUTH: 'https://id.coway.com/auth/realms/cw-account/protocol/openid-connect/auth',
   REDIRECT: 'https://iocare-redirect.iotsvc.coway.com/redirect_bridge_empty.html',
+  /** Coway's documented device API. The iocare2.coway.com webview and its
+   *  /api/proxy are not an API, and Coway asks integrations not to use them. */
   BASE: 'https://iocare.iotsvc.coway.com/api/v1',
-  WEBVIEW: 'https://iocare2.coway.com/en',
-  /** The webview's own API proxy. The supplies (filter) endpoint lives here,
-   *  not on the main API host. */
-  PROXY: 'https://iocare2.coway.com/api/proxy/api/v1',
 } as const;
+
+/** Coway's region code, sent as a header on every API request (400 F1016 without
+ *  it). NUS is North America; EUR and GBR exist but are untested here. */
+export const REGION = 'NUS';
 
 export const CLIENT_ID = 'cwid-prd-iocare-plus-25MJGcYX';
 export const CLIENT_NAME = 'IOCARE';
-export const APP_VERSION = '2.15.0';
 export const USER_AGENT = PLUGIN_NAME;
 
 /** Coway marks purifiers with this Korean category name ("air purifier"). */

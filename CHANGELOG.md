@@ -2,6 +2,21 @@
 
 Each release is described here first; `npm version` and the release workflow refuse to release a version without its section. Releases before v1.3.0: see the [GitHub releases](https://github.com/sunnierseattle/homebridge-coway-iocare/releases).
 
+## v1.5.0 — Coway's official device API
+
+### Changed
+
+- **Purifier state now comes from Coway's documented JSON API.** Power, mode, fan speed, panel light, air quality and filter life are read from the endpoints Coway documents for third-party integrations, instead of from the page the IoCare app shows in a webview. Coway has asked integrations to stop reading that page, and it stops working when Coway retires its old sign-in (targeted for Q1 2027). Each poll is also much smaller: a few short JSON replies instead of a ~400 KB page.
+- **Rejected commands are reported.** Coway now answers commands with a status code, and a rejection is logged as an error instead of being treated as success.
+- **Device discovery sends your real time zone** to Coway, as its guide asks.
+
+### Removed
+
+- **The firmware version is no longer updated** in the accessory details. Coway's API does not report it. The value already shown stays.
+- **A filter reset on the unit now takes up to 10 minutes to show** in Home. The webview carried filter readings on every poll; the API has them only in the filter list, which is read every 10 minutes (previously every 30, with early refreshes).
+- **Airmega 250S: filter life may disappear.** The webview was this model's only source of filter life. If your 250S shows filter tiles today, please open an issue after updating.
+
+
 ## v1.4.1 — Fix purifier stuck on No Response
 
 ### Fixed
