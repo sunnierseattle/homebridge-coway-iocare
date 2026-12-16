@@ -130,6 +130,13 @@ Search for **Coway Airmega** in the Homebridge UI plugin browser, or:
 npm install -g homebridge-coway-iocare
 ```
 
+### Try the beta
+
+When a beta is available, open **Manage Version** for Coway Airmega in the
+Homebridge UI and select **beta**. Choose **latest** to return to stable.
+For a command-line installation, use `npm install -g homebridge-coway-iocare@beta`
+or `npm install -g homebridge-coway-iocare@latest`, then restart Homebridge.
+
 ## Configuration
 
 Configurable through the Homebridge UI, or by hand:
@@ -233,6 +240,18 @@ without its section, and the release workflow checks again before publishing:
 the section becomes the GitHub release that the Homebridge UI shows. If
 `npm version` stops for missing notes, run
 `git checkout package.json package-lock.json`, add the section, and retry.
+
+### Publishing a beta
+
+Add and commit release notes for the exact next tag before each version bump.
+For example, starting from 1.5.0, run `npm version preminor --preid beta`
+for `v1.6.0-beta.0`, then `npm version prerelease` for each subsequent beta.
+Push each release with `git push --follow-tags`. The workflow publishes numbered
+betas under npm's `beta` tag and marks them as prereleases on GitHub.
+
+To graduate the last beta, add and commit the stable notes, run
+`npm version 1.6.0` for this example, and push with `git push --follow-tags`.
+Stable releases update `latest`. Other prerelease formats stop before publication.
 
 ## Credit
 

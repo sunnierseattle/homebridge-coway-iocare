@@ -30,13 +30,14 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false # never cache in release builds
 
-      - name: Check the tag matches package.json
+      - name: Check the tag matches package.json and select the release channel
         run: |
           version=$(node -p "require('./package.json').version")
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
             exit 1
           fi
+          bash scripts/release-channel.sh "$version" >> "$GITHUB_ENV"
 
       # Before anything is published: a version with no CHANGELOG.md section
       # stops here, so npm and GitHub never get a release without notes.
@@ -58,7 +59,7 @@ jobs:
           if npm view "$name@$version" version >/dev/null 2>&1; then
             echo "$name@$version is already on npm; skipping publish."
           else
-            npm publish
+            npm publish --tag "$NPM_TAG"
           fi
 
       # The Homebridge UI reads its release notes from this.
@@ -70,5 +71,6 @@ jobs:
             echo "Release $GITHUB_REF_NAME already exists; skipping."
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag \
+              --prerelease="$GH_PRERELEASE" \
               --title "$(cat "$RUNNER_TEMP/title.txt")" --notes-file "$RUNNER_TEMP/notes.md"
           fi
