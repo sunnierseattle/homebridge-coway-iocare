@@ -5,15 +5,12 @@ import type {
 import { CowayClient, type PurifierDevice } from './cowayClient.js';
 import { CowayAuthError, PasswordExpiredError, RateLimitedError } from './errors.js';
 import { AirmegaAccessory } from './platformAccessory.js';
-import {
-  DEFAULT_POLL_INTERVAL_S, MAX_DISCOVERY_RETRY_S, MIN_POLL_INTERVAL_S, PLATFORM_NAME, PLUGIN_NAME,
-} from './settings.js';
+import { MAX_DISCOVERY_RETRY_S, PLATFORM_NAME, PLUGIN_NAME, POLL_INTERVAL_MS } from './settings.js';
 
 interface CowayConfig extends PlatformConfig {
   username?: string;
   password?: string;
   skipPasswordChange?: boolean;
-  pollIntervalSeconds?: number;
   exposeLight?: boolean;
   exposeModeSwitches?: boolean;
   lightConvention?: 'auto' | 'onOff' | 'mode';
@@ -25,7 +22,6 @@ export class CowayPlatform implements DynamicPlatformPlugin {
   public readonly accessories: PlatformAccessory[] = [];
 
   private readonly client?: CowayClient;
-  private readonly pollIntervalMs: number;
   private timer?: NodeJS.Timeout;
   private retryTimer?: NodeJS.Timeout;
   private discoveryAttempts = 0;
@@ -39,16 +35,6 @@ export class CowayPlatform implements DynamicPlatformPlugin {
   ) {
     this.Service = api.hap.Service;
     this.Characteristic = api.hap.Characteristic;
-
-    // Coway polls are several HTTPS round-trips each; a fast interval both
-    // wastes the account's rate budget and slows every HomeKit read.
-    // A hand-edited config can hold anything; setInterval(NaN) fires every 1ms.
-    let requested = Number(config.pollIntervalSeconds ?? DEFAULT_POLL_INTERVAL_S);
-    if (!Number.isFinite(requested)) {
-      log.warn(`Ignoring pollIntervalSeconds "${config.pollIntervalSeconds}"; using ${DEFAULT_POLL_INTERVAL_S}s.`);
-      requested = DEFAULT_POLL_INTERVAL_S;
-    }
-    this.pollIntervalMs = Math.max(MIN_POLL_INTERVAL_S, requested) * 1000;
 
     if (!config.username || !config.password) {
       this.log.error('No Coway IoCare username/password configured; the platform will stay idle.');
@@ -97,7 +83,7 @@ export class CowayPlatform implements DynamicPlatformPlugin {
       // Usually a network blip or a Coway outage at boot: back off and retry,
       // rather than leaving cached accessories unwired until a manual restart.
       const delayMs = Math.min(
-        this.pollIntervalMs * 2 ** this.discoveryAttempts++, MAX_DISCOVERY_RETRY_S * 1000);
+        POLL_INTERVAL_MS * 2 ** this.discoveryAttempts++, MAX_DISCOVERY_RETRY_S * 1000);
       this.log.warn(`Retrying device discovery in ${Math.round(delayMs / 1000)}s.`);
       this.retryTimer = setTimeout(() => void this.discover(), delayMs);
       return;
@@ -146,7 +132,7 @@ export class CowayPlatform implements DynamicPlatformPlugin {
     }
 
     await this.poll();
-    this.timer = setInterval(() => void this.poll(), this.pollIntervalMs);
+    this.timer = setInterval(() => void this.poll(), POLL_INTERVAL_MS);
   }
 
   /** One cloud read per device per tick, shared by all of its characteristics. */

@@ -86,21 +86,21 @@ describe('CowayPlatform', () => {
     expect(api.registerPlatformAccessories.mock.calls[0][2]).toHaveLength(1);
   });
 
-  it.each([['abc'], [null], [Number.NaN]])(
-    'falls back to the default poll interval for an unusable value (%s)',
+  it.each([undefined, 30, 45, 90, 'abc', null, Number.NaN])(
+    'polls every minute and silently ignores legacy pollIntervalSeconds (%s)',
     async (value) => {
       client.listPurifiers.mockResolvedValue([device('A')]);
-      const { log } = start({ pollIntervalSeconds: value });
+      const { log } = start(value === undefined ? {} : { pollIntervalSeconds: value });
       await vi.advanceTimersByTimeAsync(0);
       client.readState.mockClear();
 
-      await vi.advanceTimersByTimeAsync(59_000);
+      expect(log.warn).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(59_999);
       expect(client.readState).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(1);
       expect(client.readState).toHaveBeenCalledTimes(1);
-      if (value !== null) {
-        expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('pollIntervalSeconds'));
-      }
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(client.readState).toHaveBeenCalledTimes(2);
     });
 
   it('skips a poll while the previous one is still running', async () => {
@@ -108,10 +108,10 @@ describe('CowayPlatform', () => {
     client.readState
       .mockRejectedValueOnce(new Error('first poll settles'))
       .mockImplementation(() => new Promise(() => {})); // later polls hang
-    start({ pollIntervalSeconds: 30 });
+    start();
     await vi.advanceTimersByTimeAsync(0);
 
-    await vi.advanceTimersByTimeAsync(90_000);
+    await vi.advanceTimersByTimeAsync(180_000);
     expect(client.readState).toHaveBeenCalledTimes(2);
   });
 });

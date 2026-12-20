@@ -142,7 +142,6 @@ Configurable through the Homebridge UI, or by hand:
       "name": "Coway Airmega",
       "username": "you@example.com",
       "password": "your-iocare-password",
-      "pollIntervalSeconds": 60,
       "exposeLight": false
     }
   ]
@@ -154,7 +153,6 @@ Configurable through the Homebridge UI, or by hand:
 | `username` | string | — | IoCare account email or phone number. Required. |
 | `password` | string | — | IoCare account password. Required. |
 | `skipPasswordChange` | boolean | `true` | Answer Coway's 60-day password-change prompt with "change next time", as the IoCare app allows. |
-| `pollIntervalSeconds` | integer | `60` | How often to read state. Values below 30 are clamped. |
 | `exposeLight` | boolean | `false` | Expose the panel light as a HomeKit bulb. |
 | `exposeModeSwitches` | boolean | `false` | Expose the model's Night / Rapid / Eco modes as switches, which HomeKit cannot otherwise reach. |
 | `lightConvention` | `auto` \| `onOff` \| `mode` | `auto` | Panel-light encoding. `auto` follows the model; only change it if the light behaves backwards. |
@@ -182,9 +180,8 @@ Read this section before opening an issue about login failures.
   a single login, and **stops until Homebridge restarts** after a rate-limit
   response or a rejected password, rather than retrying into a block. Fix the
   password or wait out the block, then restart Homebridge.
-- **Polling costs several cloud requests per device per tick.** Filter life is
-  read at most every 10 minutes, and the 30-second poll floor exists to protect
-  your rate budget.
+- **The plugin polls each purifier once a minute.** It checks filter life at
+  most once every 10 minutes.
 
 ## Troubleshooting
 
