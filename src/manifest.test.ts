@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 // Rules the Homebridge verification checker enforces on the published files.
@@ -18,9 +18,20 @@ describe('config.schema.json', () => {
   const { schema } = read('config.schema.json');
 
   it('lists required fields at the object level, as JSON Schema expects', () => {
-    expect(schema.required).toEqual(['name', 'username', 'password']);
+    expect(schema.required).toEqual(['name']);
     for (const [key, property] of Object.entries(schema.properties)) {
       expect((property as Record<string, unknown>).required, key).toBeUndefined();
+    }
+  });
+
+  it('ships the custom UI without password fields', () => {
+    expect(read('config.schema.json').customUi).toBe(true);
+    expect(read('package.json').files).toContain('homebridge-ui');
+    for (const entry of ['public/index.html', 'server.js']) {
+      expect(existsSync(new URL('../homebridge-ui/' + entry, import.meta.url)), entry).toBe(true);
+    }
+    for (const field of ['username', 'password', 'skipPasswordChange']) {
+      expect(schema.properties).not.toHaveProperty(field);
     }
   });
 

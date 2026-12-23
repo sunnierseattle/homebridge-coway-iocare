@@ -2,6 +2,7 @@ import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge
 
 import type { CowayClient, PurifierDevice } from './cowayClient.js';
 import { profileFor } from './models.js';
+import { CowayAuthError, DeviceAccessError } from './errors.js';
 import type { CowayPlatform } from './platform.js';
 import {
   commandsFor, detectLightConvention, isLightOn, lightCommand, speedStep, toAirQuality, toRotationSpeed,
@@ -46,6 +47,7 @@ export class AirmegaAccessory {
   private readonly modeSwitches = new Map<string, Service>();
 
   private state?: PurifierState;
+  private disconnected = false;
   private lightConvention: LightConvention;
   /** Consecutive failed polls, so a run of them is reported once, not every minute. */
   private failures = 0;
@@ -195,8 +197,15 @@ export class AirmegaAccessory {
     }
   }
 
+  disconnect(): void {
+    if (!this.disconnected) {
+      this.disconnected = true;
+      this.purifier.updateCharacteristic(this.platform.Characteristic.Active, this.noResponse());
+    }
+  }
+
   private read<T extends CharacteristicValue>(pick: (s: PurifierState) => T, fallback: T): T {
-    if (this.state && !this.state.online) {
+    if (this.disconnected || this.state?.online === false) {
       // The cloud still answers with the purifier's last state; showing it as
       // live would hide that the unit is unplugged or off WiFi.
       throw this.noResponse();
@@ -323,6 +332,7 @@ export class AirmegaAccessory {
       // Some models (the 400S) obey a lock command but never report lock state.
       // Hold the last value set, or the toggle snaps back to unlocked every poll.
       s.buttonLock ??= this.accessory.context.buttonLock ?? false;
+      this.disconnected = false;
       this.state = s;
       if (this.failures >= FAILURES_BEFORE_WARNING) {
         this.platform.log.info(`${this.device.nickname}: Coway is reachable again.`);
@@ -370,6 +380,9 @@ export class AirmegaAccessory {
       this.light?.updateCharacteristic(
         Characteristic.On, isLightOn(s.lightRaw, this.lightConvention));
     } catch (err) {
+      if (err instanceof DeviceAccessError || err instanceof CowayAuthError) {
+        this.disconnect();
+      }
       // One failure is usually a blip; a run of them means the user should know.
       this.failures++;
       const message = `Poll failed for ${this.device.nickname}: ${(err as Error).message}`;

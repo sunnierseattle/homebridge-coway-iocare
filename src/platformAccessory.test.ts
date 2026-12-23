@@ -2,6 +2,7 @@ import * as hap from '@homebridge/hap-nodejs';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { CowayClient, PurifierDevice } from './cowayClient.js';
+import { DeviceAccessError } from './errors.js';
 import { FakePlatformAccessory, makeLog } from './homebridge.harness.js';
 import type { CowayPlatform } from './platform.js';
 import { AirmegaAccessory } from './platformAccessory.js';
@@ -77,6 +78,24 @@ describe('AirmegaAccessory polling', () => {
 
     await airmega.refresh();
     expect(log.info).toHaveBeenCalledWith(expect.stringMatching(/reachable again/i));
+  });
+
+  it('does not show a false Off state when the initial device read is unauthorized', async () => {
+    const readState = vi.fn().mockRejectedValueOnce(new DeviceAccessError('HTTP 401')).mockResolvedValue(state());
+    const { airmega, active } = makeAccessory({ readState });
+    await airmega.refresh();
+    await expect(active.handleGetRequest()).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    await airmega.refresh();
+    await expect(active.handleGetRequest()).resolves.toBe(1);
+  });
+
+  it('stops serving old readings after sign-out and recovers on the next successful poll', async () => {
+    const { airmega, active } = makeAccessory();
+    await airmega.refresh();
+    airmega.disconnect();
+    await expect(active.handleGetRequest()).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    await airmega.refresh();
+    await expect(active.handleGetRequest()).resolves.toBe(1);
   });
 
   it('shows No Response while Coway reports the purifier offline', async () => {

@@ -1,9 +1,5 @@
-import {
-  login as defaultLogin, refresh as defaultRefresh, type LoginOptions, type Tokens,
-} from './cowayAuth.js';
-import {
-  CowayAuthError, CowayError, PasswordExpiredError, RateLimitedError, ServerMaintenanceError,
-} from './errors.js';
+import type { DeviceFlow } from './cowayAuth.js';
+import { CowayError, DeviceAccessError, ServerMaintenanceError } from './errors.js';
 import {
   parsePurifierState, type FilterReading, type IaqInfo, type PurifierState,
 } from './purifierState.js';
@@ -12,7 +8,6 @@ import {
   PURIFIER_CATEGORY,
   REGION,
   REQUEST_TIMEOUT_MS,
-  TOKEN_REFRESH_MARGIN_MS,
   USER_AGENT,
 } from './settings.js';
 
@@ -30,12 +25,6 @@ export interface PurifierDevice {
  *  handful of fields we actually read rather than modelling the whole schema. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = Record<string, any>;
-
-interface ClientDeps {
-  login: (u: string, p: string, options: LoginOptions) => Promise<Tokens>;
-  refresh: (t: string) => Promise<Tokens>;
-  sleep: (ms: number) => Promise<void>;
-}
 
 /** Retries after the first attempt, for server errors and dropped connections. */
 const MAX_RETRIES = 2;
@@ -61,71 +50,13 @@ const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** Talks to Coway IoCare, holding one token pair across the plugin's lifetime. */
 export class CowayClient {
-  private tokens?: Tokens;
-  /** In-flight auth, so concurrent accessors share one login instead of racing. */
-  private pending?: Promise<string>;
-  /**
-   * Set once Coway rate-limits us or rejects the credentials. Either way another
-   * login cannot succeed until the user acts, and every failed attempt counts
-   * towards Coway's 24-hour lockout, so stop until Homebridge restarts.
-   */
-  private blocked?: Error;
-  private readonly deps: ClientDeps;
   private readonly supplies = new Map<string, { at: number; readings: FilterReading[] }>();
 
   constructor(
-    private readonly username: string,
-    private readonly password: string,
-    deps?: Partial<ClientDeps>,
-    private readonly loginOptions: LoginOptions = {},
-  ) {
-    this.deps = { login: defaultLogin, refresh: defaultRefresh, sleep, ...deps };
-  }
-
-  /** Return a usable access token, logging in or refreshing only when needed. */
-  async accessToken(): Promise<string> {
-    if (this.blocked) {
-      throw this.blocked;
-    }
-
-    const current = this.tokens;
-    if (current && current.expiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS) {
-      return current.accessToken;
-    }
-    if (this.pending) {
-      return this.pending;
-    }
-
-    this.pending = this.authenticate(current).finally(() => {
-      this.pending = undefined; 
-    });
-    return this.pending;
-  }
-
-  private async authenticate(current: Tokens | undefined): Promise<string> {
-    try {
-      // A live refresh token is cheaper than a fresh login, and Coway counts
-      // logins towards the threshold that triggers a 24-hour block.
-      if (current) {
-        try {
-          this.tokens = await this.deps.refresh(current.refreshToken);
-          return this.tokens.accessToken;
-        } catch {
-          this.tokens = undefined;
-        }
-      }
-      this.tokens = await this.deps.login(this.username, this.password, this.loginOptions);
-      return this.tokens.accessToken;
-    } catch (err) {
-      if (err instanceof RateLimitedError || err instanceof CowayAuthError
-        || err instanceof PasswordExpiredError) {
-        this.blocked = err;
-      }
-      throw err;
-    }
-  }
+    private readonly auth: Pick<DeviceFlow, 'accessToken'>,
+    private readonly wait = sleep,
+  ) {}
 
   private authHeaders(token: string): Record<string, string> {
     return {
@@ -154,7 +85,7 @@ export class CowayClient {
           throw err;
         }
       }
-      await this.deps.sleep(RETRY_BASE_MS * 2 ** attempt);
+      await this.wait(RETRY_BASE_MS * 2 ** attempt);
     }
   }
 
@@ -166,14 +97,12 @@ export class CowayClient {
   private async authedRequest(
     url: URL | string, init: (token: string) => RequestInit,
   ): Promise<Response> {
-    const res = await this.request(url, init(await this.accessToken()));
+    const token = await this.auth.accessToken();
+    const res = await this.request(url, init(token));
     if (res.status !== 401) {
       return res;
     }
-    if (this.tokens) {
-      this.tokens = { ...this.tokens, expiresAt: 0 };
-    }
-    return this.request(url, init(await this.accessToken()));
+    return this.request(url, init(await this.auth.accessToken(token)));
   }
 
   /**
@@ -185,6 +114,10 @@ export class CowayClient {
     const body = (await res.json().catch(() => ({}))) as Json;
     if (body?.code === MAINTENANCE || (body?.data && 'maintainInfos' in (body.data as object))) {
       throw new ServerMaintenanceError('Coway servers are undergoing maintenance.');
+    }
+    if (res.status === 401) {
+      const endpoint = new URL(url).pathname.split('/').at(-1);
+      throw new DeviceAccessError(`Coway returned HTTP 401 for ${endpoint} after refresh (traceId ${body?.traceId ?? 'unavailable'}).`);
     }
     if (!res.ok) {
       throw new CowayError(`Coway returned ${res.status} for ${url}.`);
@@ -206,6 +139,15 @@ export class CowayClient {
     return body;
   }
 
+  // Discovery drives HomeKit accessory removal. Missing data is not a valid empty list.
+  private async listContent(url: URL): Promise<Json[]> {
+    const content = (await this.getJson(url)).data?.content;
+    if (!Array.isArray(content)) {
+      throw new CowayError(`Incomplete Coway list for ${url.pathname.split('/').at(-1)}.`);
+    }
+    return content;
+  }
+
   /** Every purifier across every "place" on the account. */
   async listPurifiers(): Promise<PurifierDevice[]> {
     const info = await this.getJson(`${Endpoint.BASE}/com/my-info`);
@@ -219,7 +161,7 @@ export class CowayClient {
       pageSize: '20',
       timezoneId: timeZone(),
     }).toString();
-    const places = ((await this.getJson(placesUrl)).data?.content ?? []) as Json[];
+    const places = await this.listContent(placesUrl);
 
     const found: PurifierDevice[] = [];
     for (const place of places) {
@@ -228,7 +170,7 @@ export class CowayClient {
       }
       const devicesUrl = new URL(`${Endpoint.BASE}/com/places/${place.placeId}/devices`);
       devicesUrl.search = new URLSearchParams({ pageIndex: '0', pageSize: '100' }).toString();
-      const devices = ((await this.getJson(devicesUrl)).data?.content ?? []) as Json[];
+      const devices = await this.listContent(devicesUrl);
 
       for (const d of devices) {
         if (d.categoryName !== PURIFIER_CATEGORY) {

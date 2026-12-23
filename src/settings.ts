@@ -6,8 +6,6 @@ export const PLUGIN_NAME = 'homebridge-coway-iocare';
 
 /** Coway IoCare endpoints. */
 export const Endpoint = {
-  OAUTH: 'https://id.coway.com/auth/realms/cw-account/protocol/openid-connect/auth',
-  REDIRECT: 'https://iocare-redirect.iotsvc.coway.com/redirect_bridge_empty.html',
   /** Coway's documented device API. The iocare2.coway.com webview and its
    *  /api/proxy are not an API, and Coway asks integrations not to use them. */
   BASE: 'https://iocare.iotsvc.coway.com/api/v1',
@@ -17,8 +15,6 @@ export const Endpoint = {
  *  it). NUS is North America; EUR and GBR exist but are untested here. */
 export const REGION = 'NUS';
 
-export const CLIENT_ID = 'cwid-prd-iocare-plus-25MJGcYX';
-export const CLIENT_NAME = 'IOCARE';
 export const USER_AGENT = PLUGIN_NAME;
 
 /** Coway marks purifiers with this Korean category name ("air purifier"). */
@@ -48,7 +44,6 @@ export const Mode = {
 } as const;
 
 /** Access tokens are valid for one hour; refresh with this much margin left. */
-export const TOKEN_TTL_MS = 60 * 60 * 1000;
 export const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
 /** Every Coway request, login included. A hung connection would otherwise stall the poll loop indefinitely. */

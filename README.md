@@ -6,7 +6,9 @@
 Homebridge plugin that brings WiFi-connected **Coway Airmega** air purifiers into
 HomeKit — power, fan speed, auto mode, air quality, filter life and the panel light.
 
-Written in TypeScript with **no runtime dependencies**.
+**Upgrading from 1.5 or earlier?** Update the plugin and approve Homebridge
+once on Coway's sign-in page. Your old password settings cannot be migrated
+into a Coway ID session. [Sign in with Coway ID](#sign-in-with-coway-id).
 
 ## Device compatibility
 
@@ -137,6 +139,30 @@ Homebridge UI and select **beta**. Choose **latest** to return to stable.
 For a command-line installation, use `npm install -g homebridge-coway-iocare@beta`
 or `npm install -g homebridge-coway-iocare@latest`, then restart Homebridge.
 
+## Sign in with Coway ID
+
+1. Open **Plugins → Coway Airmega → Settings** in Homebridge. Select **Sign in**
+   if you don't already see a code.
+2. Scan the QR code or select **Open Coway ID**. Check the code against the
+   one in Homebridge, sign in at `id.coway.com` and approve the connection.
+   Keep the settings open until you see **Signed in**.
+3. Save the settings. This removes the old login fields from the active plugin
+   configuration. Restart the bridge if Homebridge asks you to. Existing
+   HomeKit accessories keep their identifiers.
+
+Without the UI, use the configuration below and start Homebridge. Open the
+Coway link in the bridge log and approve the displayed code. If the code
+expires, restart the bridge to request another one. Remove any old
+`username`, `password` and `skipPasswordChange` entries from manual configs.
+Keep approval codes and links out of shared logs.
+
+The plugin stores its session and installation ID in
+`homebridge-coway-iocare/session.json` under the Homebridge storage directory.
+Protect that file and any backups like a password. The plugin refreshes the
+session automatically. If Coway requires approval again, open settings and
+repeat the sign-in steps. **Sign out** revokes the refresh token and clears
+the local session. Use settings to sign back in after an explicit sign-out.
+
 ## Configuration
 
 Configurable through the Homebridge UI, or by hand:
@@ -147,8 +173,6 @@ Configurable through the Homebridge UI, or by hand:
     {
       "platform": "CowayAirmega",
       "name": "Coway Airmega",
-      "username": "you@example.com",
-      "password": "your-iocare-password",
       "exposeLight": false
     }
   ]
@@ -157,9 +181,6 @@ Configurable through the Homebridge UI, or by hand:
 
 | Option | Type | Default | Notes |
 |---|---|---|---|
-| `username` | string | — | IoCare account email or phone number. Required. |
-| `password` | string | — | IoCare account password. Required. |
-| `skipPasswordChange` | boolean | `true` | Answer Coway's 60-day password-change prompt with "change next time", as the IoCare app allows. |
 | `exposeLight` | boolean | `false` | Expose the panel light as a HomeKit bulb. |
 | `exposeModeSwitches` | boolean | `false` | Expose the model's Night / Rapid / Eco modes as switches, which HomeKit cannot otherwise reach. |
 | `lightConvention` | `auto` \| `onOff` \| `mode` | `auto` | Panel-light encoding. `auto` follows the model; only change it if the light behaves backwards. |
@@ -168,25 +189,10 @@ Purifiers are discovered automatically across every "place" on the account.
 
 ## Account requirements and limits
 
-Read this section before opening an issue about login failures.
-
-- **The purifier must be in the IoCare+ app.** The plugin signs in as the
-  IoCare+ app, the newer of Coway's two apps. If discovery finds no purifiers,
-  check that yours appears in IoCare+, not only in the older IoCare app.
-- **Email/password accounts only.** If your IoCare account signs in with Google
-  or Apple, there is no password to send and the plugin cannot authenticate.
-  You would need to create an IoCare account with a password.
-- **Coway asks for a password change every 60 days.** Like the IoCare app, the
-  plugin answers "change next time" and carries on, logging a reminder. Set
-  `skipPasswordChange` to `false` to have it stop and report
-  `PasswordExpiredError` instead.
-- **Coway rate-limits logins,** blocking an account for roughly 24 hours after
-  repeated failures, and the block covers the IoCare app too. The plugin is
-  deliberately conservative here: it holds one token pair for its lifetime,
-  prefers refreshing over re-authenticating, collapses concurrent callers onto
-  a single login, and **stops until Homebridge restarts** after a rate-limit
-  response or a rejected password, rather than retrying into a block. Fix the
-  password or wait out the block, then restart Homebridge.
+- **Add your purifier to IoCare+ first.** Sign in with the same Coway account.
+- **Coway is retiring password login.** Legacy sign-ins stop December 23, 2026
+  at 15:00 UTC. Existing legacy sessions stop refreshing December 30 at
+  15:00 UTC. Earlier plugin versions lose their sessions on restart.
 - **The plugin polls each purifier once a minute.** It checks filter life at
   most once every 10 minutes.
 
@@ -210,9 +216,10 @@ repeats, open an issue and include the code and path from the log.
 reports filter life directly; if you have already replaced them, reset the
 counter in the IoCare app.
 
-**`Coway rejected the username or password`.** See the account section above —
-social login and an outdated password are the usual causes. The plugin stops
-trying after this, so correct the config and restart Homebridge.
+**Signed in but seeing HTTP 401?** The plugin refreshes the access token and
+retries once. If device reads still fail, check for a Coway service issue.
+A successful sign-in alone does not confirm access to device data. Never
+post tokens, device identifiers or verification links in a bug report.
 
 ## Development
 
@@ -252,11 +259,9 @@ Stable releases update `latest`. Other prerelease formats stop before publicatio
 
 ## Credit
 
-The IoCare authentication and control protocol was reverse-engineered by
-[RobertD502/cowayaio](https://github.com/RobertD502/cowayaio), whose Python
-implementation is the reference for the flow used here. This plugin is an
-independent TypeScript implementation, not a port or a wrapper, and carries no
-runtime dependencies.
+Earlier releases drew on [RobertD502/cowayaio](https://github.com/RobertD502/cowayaio)
+for the legacy IoCare authentication and control protocol. The plugin now
+uses Coway ID device authorization and the documented IoCare+ device API.
 
 Not affiliated with or endorsed by Coway.
 
