@@ -58,7 +58,7 @@
   "homepage": "https://github.com/sunnierseattle/homebridge-coway-iocare#readme",
   "overrides": {
     "nodemon": {
-      "minimatch@10": "^11.0.22"
+      "minimatch": "^11.0.22"
     }
   }
 }
