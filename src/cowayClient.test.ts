@@ -1,112 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CowayClient } from './cowayClient.js';
-import { CowayAuthError, PasswordExpiredError, RateLimitedError, ServerMaintenanceError } from './errors.js';
-import { TOKEN_REFRESH_MARGIN_MS } from './settings.js';
-
-const tokens = (expiresInMs: number) => ({
-  accessToken: 'access',
-  refreshToken: 'refresh',
-  expiresAt: Date.now() + expiresInMs,
-});
-
-function makeClient(auth: Partial<Parameters<typeof CowayClient.prototype.constructor>[2]> = {}) {
-  const deps = {
-    login: vi.fn().mockResolvedValue(tokens(60 * 60 * 1000)),
-    refresh: vi.fn().mockResolvedValue(tokens(60 * 60 * 1000)),
-    ...auth,
-  };
-  return { client: new CowayClient('u', 'p', deps as never), deps };
-}
-
-describe('CowayClient token lifecycle', () => {
-  beforeEach(() => vi.clearAllMocks());
-
-  it('logs in exactly once and reuses the token across calls', async () => {
-    const { client, deps } = makeClient();
-    await client.accessToken();
-    await client.accessToken();
-    await client.accessToken();
-    expect(deps.login).toHaveBeenCalledTimes(1);
-    expect(deps.refresh).not.toHaveBeenCalled();
-  });
-
-  it('refreshes rather than re-logging in when the token is near expiry', async () => {
-    const { client, deps } = makeClient({
-      login: vi.fn().mockResolvedValue(tokens(TOKEN_REFRESH_MARGIN_MS - 1000)),
-    });
-    await client.accessToken();
-    await client.accessToken();
-    expect(deps.login).toHaveBeenCalledTimes(1);
-    expect(deps.refresh).toHaveBeenCalledTimes(1);
-  });
-
-  it('falls back to a full login when the refresh token has been rejected', async () => {
-    const { client, deps } = makeClient({
-      login: vi.fn()
-        .mockResolvedValueOnce(tokens(TOKEN_REFRESH_MARGIN_MS - 1000))
-        .mockResolvedValue(tokens(60 * 60 * 1000)),
-      refresh: vi.fn().mockRejectedValue(new Error('invalid refresh token')),
-    });
-    await client.accessToken();
-    await expect(client.accessToken()).resolves.toBe('access');
-    expect(deps.login).toHaveBeenCalledTimes(2);
-  });
-
-  it('does not retry after a rate-limit error, so it cannot deepen the block', async () => {
-    const { client, deps } = makeClient({
-      login: vi.fn().mockRejectedValue(new RateLimitedError('blocked')),
-    });
-    await expect(client.accessToken()).rejects.toThrow(RateLimitedError);
-    await expect(client.accessToken()).rejects.toThrow(RateLimitedError);
-    expect(deps.login).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ['rejected credentials', new CowayAuthError('bad password')],
-    ['a forced password change', new PasswordExpiredError('change it')],
-  ])('stops logging in after %s, since every retry counts towards a lockout', async (_, error) => {
-    const { client, deps } = makeClient({ login: vi.fn().mockRejectedValue(error) });
-    await expect(client.accessToken()).rejects.toBe(error);
-    await expect(client.accessToken()).rejects.toBe(error);
-    expect(deps.login).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps retrying a login that failed for a transient reason', async () => {
-    const { client } = makeClient({
-      login: vi.fn()
-        .mockRejectedValueOnce(new Error('socket hang up'))
-        .mockResolvedValue(tokens(60 * 60 * 1000)),
-    });
-    await expect(client.accessToken()).rejects.toThrow('socket hang up');
-    await expect(client.accessToken()).resolves.toBe('access');
-  });
-
-  it('collapses concurrent callers onto a single login', async () => {
-    let release: (v: unknown) => void = () => {};
-    const gate = new Promise((r) => {
-      release = r; 
-    });
-    const { client, deps } = makeClient({
-      login: vi.fn().mockImplementation(async () => {
-        await gate; return tokens(60 * 60 * 1000); 
-      }),
-    });
-    const all = Promise.all([client.accessToken(), client.accessToken(), client.accessToken()]);
-    release(null);
-    await all;
-    expect(deps.login).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('CowayClient login options', () => {
-  it('passes the password-change preference through to the login', async () => {
-    const login = vi.fn().mockResolvedValue(tokens(60 * 60 * 1000));
-    const client = new CowayClient('u', 'p', { login }, { skipPasswordChange: true });
-    await client.accessToken();
-    expect(login).toHaveBeenCalledWith('u', 'p', { skipPasswordChange: true });
-  });
-});
+import { DeviceAccessError, DeviceOfflineError, ServerMaintenanceError } from './errors.js';
 
 describe('CowayClient requests', () => {
   const device = {
@@ -118,11 +13,10 @@ describe('CowayClient requests', () => {
 
   function makeRequestClient() {
     const deps = {
-      login: vi.fn().mockResolvedValue(tokens(60 * 60 * 1000)),
-      refresh: vi.fn().mockResolvedValue({ ...tokens(60 * 60 * 1000), accessToken: 'fresh' }),
+      accessToken: vi.fn(async (rejected?: string) => rejected ? 'fresh' : 'access'),
       sleep: vi.fn().mockResolvedValue(undefined),
     };
-    return { client: new CowayClient('u', 'p', deps), deps };
+    return { client: new CowayClient(deps, deps.sleep), deps };
   }
 
   afterEach(() => vi.unstubAllGlobals());
@@ -136,8 +30,26 @@ describe('CowayClient requests', () => {
 
     await client.control(device, '0001', '1');
 
-    expect(deps.refresh).toHaveBeenCalledTimes(1);
+    expect(deps.accessToken).toHaveBeenLastCalledWith('access');
     expect(fetch.mock.calls[1][1].headers.authorization).toBe('Bearer fresh');
+  });
+
+  it('stops after one retry on a persistent production 401 without signing out', async () => {
+    const fetch = vi.fn().mockResolvedValue(json(401));
+    vi.stubGlobal('fetch', fetch);
+    const { client, deps } = makeRequestClient();
+    await expect(client.readState(device)).rejects.toThrow(/401/);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(deps.accessToken).toHaveBeenCalledTimes(2);
+  });
+
+  it('includes the endpoint and trace ID without the serial when access is refused', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(401, { traceId: 'trace-123' })));
+    const { client } = makeRequestClient();
+    const error = await client.readState(device).catch((err) => err);
+    expect(error).toBeInstanceOf(DeviceAccessError);
+    expect(error.message).toMatch(/401.*connection.*trace-123/);
+    expect(error.message).not.toContain(device.deviceSerial);
   });
 
   it('retries a server error with backoff, then succeeds', async () => {
@@ -226,29 +138,61 @@ describe('CowayClient requests', () => {
 
 describe('CowayClient JSON API', () => {
   const device = {
-    deviceSerial: 'S1', nickname: 'Bedroom', placeId: 'P1', modelCode: 'M', productModel: 'AP-2015E',
+    deviceSerial: 'S1', nickname: 'Bedroom', placeId: 'P1', modelCode: 'M', productModel: 'AP-1720G',
   };
   const reply = (body: unknown, status = 200) => ({
     ok: status >= 200 && status < 300, status, json: async () => body,
   });
+  const ok = (data: unknown) => ({ code: 'S1000', message: 'OK', data });
   /** Answer each request by the path it asks for. */
   const route = (table: Record<string, unknown>) => vi.fn(async (url: string | URL) => {
     const path = new URL(url).pathname;
+    if (path.endsWith('/connection') && !('/connection' in table)) {
+      return reply(ok({ isConnection: true }));
+    }
     const key = Object.keys(table).find((k) => path.endsWith(k));
     return key ? reply(table[key]) : reply({ code: 'E9000' }, 404);
   });
-  const ok = (data: unknown) => ({ code: 'S1000', message: 'OK', data });
 
   function makeClient() {
-    const deps = {
-      login: vi.fn().mockResolvedValue(tokens(60 * 60 * 1000)),
-      refresh: vi.fn(),
-      sleep: vi.fn().mockResolvedValue(undefined),
-    };
-    return new CowayClient('u', 'p', deps);
+    return new CowayClient({ accessToken: async () => 'access' }, async () => {});
   }
 
   afterEach(() => vi.unstubAllGlobals());
+
+  it('checks connection first and skips all other reads while offline', async () => {
+    const fetch = route({ '/connection': ok({ isConnection: false }) });
+    vi.stubGlobal('fetch', fetch);
+    expect((await makeClient().readState(device)).online).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(String(fetch.mock.calls[0][0])).toMatch(/com\/devices\/S1\/connection$/);
+  });
+
+  it('rejects malformed connection data', async () => {
+    vi.stubGlobal('fetch', route({ '/connection': ok({ isConnection: 'false' }) }));
+    await expect(makeClient().readState(device)).rejects.toThrow(/connection/);
+  });
+
+  it.each(['AP-2015E', 'AP-1515G', 'AP-1512HHS', 'AP-1519P'])(
+    'uses status grades without requesting relative particle counts on %s', async (productModel) => {
+      const fetch = route({
+        '/status': ok({ statusInfo: { attributes: { '0001': 1, '000E': '3', '002F': 1 } } }),
+        '/supplies': ok({ suppliesList: [] }),
+      });
+      vi.stubGlobal('fetch', fetch);
+      const s = await makeClient().readState({ ...device, productModel });
+      expect(s).toMatchObject({ aqGrade: 3, pm10: undefined, pm25: undefined });
+      expect(fetch.mock.calls.some(([url]) => String(url).includes('iaq-info'))).toBe(false);
+    });
+
+  it.each([[{ '002F': '2' }, 2], [{ '000E': 0, '002F': 2 }, undefined], [{}, undefined]] as const)(
+    'handles absent and unknown grades %o', async (attrs, grade) => {
+      vi.stubGlobal('fetch', route({
+        '/status': ok({ statusInfo: { attributes: { '0001': 1, ...attrs } } }),
+        '/supplies': ok({ suppliesList: [] }),
+      }));
+      expect((await makeClient().readState({ ...device, productModel: 'AP-2015E' })).aqGrade).toBe(grade);
+    });
 
   it('reads state from the status, iaq-info and supplies endpoints, not the webview', async () => {
     const fetch = route({
@@ -269,7 +213,7 @@ describe('CowayClient JSON API', () => {
 
   it('asks iaq-info for the region', async () => {
     const fetch = route({
-      '/status': ok({ statusInfo: { attributes: {} } }), '/iaq-info': ok({}), '/supplies': ok({ suppliesList: [] }),
+      '/status': ok({ statusInfo: { attributes: { '0001': 1 } } }), '/iaq-info': ok({}), '/supplies': ok({ suppliesList: [] }),
     });
     vi.stubGlobal('fetch', fetch);
     await makeClient().readState(device);
@@ -317,9 +261,31 @@ describe('CowayClient JSON API', () => {
     await expect(makeClient().control(device, '0007', '2')).rejects.toThrow(/F1020/);
   });
 
+  it('recognizes a device going offline during control', async () => {
+    vi.stubGlobal('fetch', route({ '/control-status': { code: 'F1014' } }));
+    await expect(makeClient().control(device, '0001', '1')).rejects.toBeInstanceOf(DeviceOfflineError);
+  });
+
+  it('stops when the device drops offline between connection and status', async () => {
+    const fetch = route({ '/status': { code: 'F1014' } });
+    vi.stubGlobal('fetch', fetch);
+    expect((await makeClient().readState(device)).online).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects an empty status instead of confirming power off', async () => {
+    vi.stubGlobal('fetch', route({ '/status': ok({ statusInfo: { attributes: {} } }) }));
+    await expect(makeClient().readState(device)).rejects.toThrow(/power status/);
+  });
+
   it('accepts a command Coway answered with S1000', async () => {
     vi.stubGlobal('fetch', route({ '/control-status': ok({ requestId: 'r1' }) }));
     await expect(makeClient().control(device, '0007', '2')).resolves.toBeUndefined();
+  });
+
+  it('never treats an incomplete discovery response as an empty account', async () => {
+    vi.stubGlobal('fetch', route({ '/com/my-info': ok({}), '/com/places': ok({}) }));
+    await expect(makeClient().listPurifiers()).rejects.toThrow(/places/);
   });
 
   it('lists places with the host\'s real time zone, since Coway may create a place from it', async () => {

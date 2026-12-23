@@ -2,6 +2,17 @@
 
 Each release is described here first; `npm version` and the release workflow refuse to release a version without its section. Releases before v1.3.0: see the [GitHub releases](https://github.com/sunnierseattle/homebridge-coway-iocare/releases).
 
+## v1.6.0-beta.0 — Sign in with Coway ID
+
+- **Action required after updating.** Open Coway Airmega settings and approve
+  Homebridge once on Coway's website using the link or QR code. Without the UI,
+  follow the link and code in the bridge log. Keep codes and links private.
+- Sign-in survives restarts. Sign out in settings to revoke the session. The
+  plugin no longer submits your password. Save settings to remove old credentials
+  from the active configuration, or remove them manually.
+- Purifiers now poll once a minute to follow Coway's guidance. The old polling
+  interval setting is ignored.
+
 ## v1.5.0 — Coway's official device API
 
 ### Changed

@@ -6,7 +6,9 @@
 Homebridge plugin that brings WiFi-connected **Coway Airmega** air purifiers into
 HomeKit — power, fan speed, auto mode, air quality, filter life and the panel light.
 
-Written in TypeScript with **no runtime dependencies**.
+**Upgrading from 1.5 or earlier?** Update the plugin and approve Homebridge
+once on Coway's sign-in page. Your old password settings cannot be migrated
+into a Coway ID session. [Sign in with Coway ID](#sign-in-with-coway-id).
 
 ## Device compatibility
 
@@ -46,8 +48,9 @@ one. If you own one of these, please report back.
 - **Filters.** Read from Coway's supplies endpoint. A filter the device never
   reports is simply not published, rather than shown at a reassuring and wrong
   100%, and neither is one Coway marks as not applicable.
-- **Pollutants.** PM10 and PM2.5 appear only once the device reports a reading,
-  for the same reason — a constant `0` would read as pristine air.
+- **Pollutants.** On the 400S, 300S (AP-1515G), Mighty S and C-Mighty, Home
+  shows the purifier's air quality grade. These models measure relative particle
+  levels. Only models reporting concentrations display PM10 or PM2.5 in µg/m³.
 - **Odor filter.** Published automatically when the supplies list includes one (an odor, deodorization or carbon filter).
 - **Panel light.** Coway uses attribute `0007` under two contradictory
   conventions: on the 400S `2` is on, while on the 250S and IconS it is an enum
@@ -85,7 +88,7 @@ exactly like a purifier that had switched itself off.
 
 | Service | Characteristics |
 |---|---|
-| **Air Purifier** | Active, Current/Target Air Purifier State, Rotation Speed, Lock Physical Controls |
+| **Air Purifier** | Active, Current/Target Air Purifier State, Rotation Speed, Lock Physical Controls (except 400S) |
 | **Air Quality Sensor** | Air Quality, PM10 Density, PM2.5 Density *(only on models that report it)* |
 | **Filter Maintenance** ×2–3 | Filter Life Level and Filter Change Indication. Pre-filter and Max2 on all models; a third odor filter on UK/EU models. Each appears only if the device reports it. |
 | **Lightbulb** | The panel light — optional, disabled by default |
@@ -114,13 +117,15 @@ Coway's hardware and HomeKit's model do not line up exactly. Where they diverge:
   named switch per mode, useful as an automation trigger: turning the Night
   switch off steps up to Low, and turning Rapid or Eco off returns to Auto,
   since Coway has no command to leave a mode.
-- **Physical-controls lock.** Some models (the 400S) obey the lock command but
-  never report lock state. There the plugin shows the last value set from
-  HomeKit, so a lock applied on the unit itself is not reflected.
-- **Air quality.** Coway grades 1–4; HomeKit uses 1–5. The mapping skips
-  HomeKit's GOOD so Coway's worst grade still reaches POOR.
-- **Filter life.** Coway reports consumption, HomeKit wants life remaining, so
-  the values are inverted before publishing. Home asks for a change below 10%.
+- **Quiet and Eco.** Auto can run quietly at 25% without activating the Night
+  switch. Choosing Manual from Quiet selects Low. On the 400S and 300S, Eco is
+  automatic and appears as powered on and idle with the fan at 0%.
+- **Physical-controls lock.** The 400S does not support button lock. Upgrading
+  removes any cached lock and particle density characteristics for this model.
+- **Air quality.** Coway grades 1–4 map to HomeKit levels 1, 3, 4 and 5. A missing
+  or zero grade appears as Unknown.
+- **Filter life.** Home shows the percentage remaining and requests a change
+  below 10%.
 
 ## Installation
 
@@ -129,6 +134,37 @@ Search for **Coway Airmega** in the Homebridge UI plugin browser, or:
 ```bash
 npm install -g homebridge-coway-iocare
 ```
+
+### Try the beta
+
+When a beta is available, open **Manage Version** for Coway Airmega in the
+Homebridge UI and select **beta**. Choose **latest** to return to stable.
+For a command-line installation, use `npm install -g homebridge-coway-iocare@beta`
+or `npm install -g homebridge-coway-iocare@latest`, then restart Homebridge.
+
+## Sign in with Coway ID
+
+1. Open **Plugins → Coway Airmega → Settings** in Homebridge. Select **Sign in**
+   if you don't already see a code.
+2. Scan the QR code or select **Open Coway ID**. Check the code against the
+   one in Homebridge, sign in at `id.coway.com` and approve the connection.
+   Keep the settings open until you see **Signed in**.
+3. Save the settings. This removes the old login fields from the active plugin
+   configuration. Restart the bridge if Homebridge asks you to. Existing
+   HomeKit accessories keep their identifiers.
+
+Without the UI, use the configuration below and start Homebridge. Open the
+Coway link in the bridge log and approve the displayed code. If the code
+expires, restart the bridge to request another one. Remove any old
+`username`, `password` and `skipPasswordChange` entries from manual configs.
+Keep approval codes and links out of shared logs.
+
+The plugin stores its session and installation ID in
+`homebridge-coway-iocare/session.json` under the Homebridge storage directory.
+Protect that file and any backups like a password. The plugin refreshes the
+session automatically. If Coway requires approval again, open settings and
+repeat the sign-in steps. **Sign out** revokes the refresh token and clears
+the local session. Use settings to sign back in after an explicit sign-out.
 
 ## Configuration
 
@@ -140,9 +176,6 @@ Configurable through the Homebridge UI, or by hand:
     {
       "platform": "CowayAirmega",
       "name": "Coway Airmega",
-      "username": "you@example.com",
-      "password": "your-iocare-password",
-      "pollIntervalSeconds": 60,
       "exposeLight": false
     }
   ]
@@ -151,10 +184,6 @@ Configurable through the Homebridge UI, or by hand:
 
 | Option | Type | Default | Notes |
 |---|---|---|---|
-| `username` | string | — | IoCare account email or phone number. Required. |
-| `password` | string | — | IoCare account password. Required. |
-| `skipPasswordChange` | boolean | `true` | Answer Coway's 60-day password-change prompt with "change next time", as the IoCare app allows. |
-| `pollIntervalSeconds` | integer | `60` | How often to read state. Values below 30 are clamped. |
 | `exposeLight` | boolean | `false` | Expose the panel light as a HomeKit bulb. |
 | `exposeModeSwitches` | boolean | `false` | Expose the model's Night / Rapid / Eco modes as switches, which HomeKit cannot otherwise reach. |
 | `lightConvention` | `auto` \| `onOff` \| `mode` | `auto` | Panel-light encoding. `auto` follows the model; only change it if the light behaves backwards. |
@@ -163,28 +192,16 @@ Purifiers are discovered automatically across every "place" on the account.
 
 ## Account requirements and limits
 
-Read this section before opening an issue about login failures.
-
-- **The purifier must be in the IoCare+ app.** The plugin signs in as the
-  IoCare+ app, the newer of Coway's two apps. If discovery finds no purifiers,
-  check that yours appears in IoCare+, not only in the older IoCare app.
-- **Email/password accounts only.** If your IoCare account signs in with Google
-  or Apple, there is no password to send and the plugin cannot authenticate.
-  You would need to create an IoCare account with a password.
-- **Coway asks for a password change every 60 days.** Like the IoCare app, the
-  plugin answers "change next time" and carries on, logging a reminder. Set
-  `skipPasswordChange` to `false` to have it stop and report
-  `PasswordExpiredError` instead.
-- **Coway rate-limits logins,** blocking an account for roughly 24 hours after
-  repeated failures, and the block covers the IoCare app too. The plugin is
-  deliberately conservative here: it holds one token pair for its lifetime,
-  prefers refreshing over re-authenticating, collapses concurrent callers onto
-  a single login, and **stops until Homebridge restarts** after a rate-limit
-  response or a rejected password, rather than retrying into a block. Fix the
-  password or wait out the block, then restart Homebridge.
-- **Polling costs several cloud requests per device per tick.** Filter life is
-  read at most every 10 minutes, and the 30-second poll floor exists to protect
-  your rate budget.
+- **Add your purifier to IoCare+ first.** Sign in with the same Coway account.
+- **Coway is retiring password login.** Legacy sign-ins stop December 23, 2026
+  at 15:00 UTC. Existing legacy sessions stop refreshing December 30 at
+  15:00 UTC. Earlier plugin versions lose their sessions on restart.
+- **The plugin waits at least 60 seconds between polls.** It checks connectivity
+  first and skips other reads while offline. Filter life is checked at most
+  once every 10 minutes.
+- **Commands are asynchronous.** Home shows accepted changes immediately, then
+  follows the reported state. If two subsequent online polls cannot confirm a
+  command, Homebridge logs a warning. The plugin does not resend it.
 
 ## Troubleshooting
 
@@ -206,9 +223,10 @@ repeats, open an issue and include the code and path from the log.
 reports filter life directly; if you have already replaced them, reset the
 counter in the IoCare app.
 
-**`Coway rejected the username or password`.** See the account section above —
-social login and an outdated password are the usual causes. The plugin stops
-trying after this, so correct the config and restart Homebridge.
+**Signed in but seeing HTTP 401?** The plugin refreshes the access token and
+retries once. If device reads still fail, check for a Coway service issue.
+A successful sign-in alone does not confirm access to device data. Never
+post tokens, device identifiers or verification links in a bug report.
 
 ## Development
 
@@ -234,13 +252,23 @@ the section becomes the GitHub release that the Homebridge UI shows. If
 `npm version` stops for missing notes, run
 `git checkout package.json package-lock.json`, add the section, and retry.
 
+### Publishing a beta
+
+Add and commit release notes for the exact next tag before each version bump.
+For example, starting from 1.5.0, run `npm version preminor --preid beta`
+for `v1.6.0-beta.0`, then `npm version prerelease` for each subsequent beta.
+Push each release with `git push --follow-tags`. The workflow publishes numbered
+betas under npm's `beta` tag and marks them as prereleases on GitHub.
+
+To graduate the last beta, add and commit the stable notes, run
+`npm version 1.6.0` for this example, and push with `git push --follow-tags`.
+Stable releases update `latest`. Other prerelease formats stop before publication.
+
 ## Credit
 
-The IoCare authentication and control protocol was reverse-engineered by
-[RobertD502/cowayaio](https://github.com/RobertD502/cowayaio), whose Python
-implementation is the reference for the flow used here. This plugin is an
-independent TypeScript implementation, not a port or a wrapper, and carries no
-runtime dependencies.
+Earlier releases drew on [RobertD502/cowayaio](https://github.com/RobertD502/cowayaio)
+for the legacy IoCare authentication and control protocol. The plugin now
+uses Coway ID device authorization and the documented IoCare+ device API.
 
 Not affiliated with or endorsed by Coway.
 

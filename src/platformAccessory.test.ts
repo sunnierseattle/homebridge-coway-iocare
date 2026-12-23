@@ -2,6 +2,7 @@ import * as hap from '@homebridge/hap-nodejs';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { CowayClient, PurifierDevice } from './cowayClient.js';
+import { DeviceAccessError, DeviceOfflineError } from './errors.js';
 import { FakePlatformAccessory, makeLog } from './homebridge.harness.js';
 import type { CowayPlatform } from './platform.js';
 import { AirmegaAccessory } from './platformAccessory.js';
@@ -12,7 +13,7 @@ const device = {
 } as PurifierDevice;
 
 const state = (overrides: Partial<PurifierState> = {}): PurifierState => ({
-  isOn: true, autoMode: false, nightMode: false, rapidMode: false, ecoMode: false,
+  isOn: true, manualMode: true, autoMode: false, nightMode: false, rapidMode: false, ecoMode: false,
   fanSpeed: 2, online: true, capabilities: {}, ...overrides,
 });
 
@@ -77,6 +78,24 @@ describe('AirmegaAccessory polling', () => {
 
     await airmega.refresh();
     expect(log.info).toHaveBeenCalledWith(expect.stringMatching(/reachable again/i));
+  });
+
+  it('does not show a false Off state when the initial device read is unauthorized', async () => {
+    const readState = vi.fn().mockRejectedValueOnce(new DeviceAccessError('HTTP 401')).mockResolvedValue(state());
+    const { airmega, active } = makeAccessory({ readState });
+    await airmega.refresh();
+    await expect(active.handleGetRequest()).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    await airmega.refresh();
+    await expect(active.handleGetRequest()).resolves.toBe(1);
+  });
+
+  it('stops serving old readings after sign-out and recovers on the next successful poll', async () => {
+    const { airmega, active } = makeAccessory();
+    await airmega.refresh();
+    airmega.disconnect();
+    await expect(active.handleGetRequest()).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    await airmega.refresh();
+    await expect(active.handleGetRequest()).resolves.toBe(1);
   });
 
   it('shows No Response while Coway reports the purifier offline', async () => {
@@ -179,6 +198,23 @@ describe('AirmegaAccessory per-model capabilities', () => {
   ])('offers only the mode switches a %s supports', (productModel, expected) => {
     const { accessory } = makeAccessory({}, { exposeModeSwitches: true }, model(productModel));
     expect(switches(accessory)).toEqual(expected);
+  });
+
+  it('removes cached lock and density readings on a 400S across polls', async () => {
+    const { accessory, purifier, client } = makeAccessory({}, {}, model('AP-1720G'));
+    expect(purifier.testCharacteristic(hap.Characteristic.LockPhysicalControls)).toBe(true);
+    accessory.context.buttonLock = true;
+    const air = accessory.getService(hap.Service.AirQualitySensor)!;
+    air.getCharacteristic(hap.Characteristic.PM10Density);
+    air.getCharacteristic(hap.Characteristic.PM2_5Density);
+    const restored = new AirmegaAccessory(
+      { Service: hap.Service, Characteristic: hap.Characteristic, api: { hap }, config: {}, log: makeLog() } as never,
+      accessory as never, client as never, device);
+    await restored.refresh();
+    expect(purifier.testCharacteristic(hap.Characteristic.LockPhysicalControls)).toBe(false);
+    expect(accessory.context.buttonLock).toBeUndefined();
+    expect(air.testCharacteristic(hap.Characteristic.PM10Density)).toBe(false);
+    expect(air.testCharacteristic(hap.Characteristic.PM2_5Density)).toBe(false);
   });
 
   it('removes a cached mode switch the model does not support', () => {
@@ -391,5 +427,82 @@ describe('AirmegaAccessory four-step speed slider', () => {
       .getCharacteristic(hap.Characteristic.On).handleSetRequest(false);
 
     expect(sent(client.control)).toEqual([['0003', '1']]);
+  });
+});
+
+describe('Coway status reconciliation', () => {
+  it.each([
+    [state({ autoMode: true, fanSpeed: 0 }), 25, 2, false],
+    [state({ autoMode: true, ecoMode: true, fanSpeed: 0 }), 0, 1, false],
+    [state({ isOn: false, nightMode: true }), 0, 0, false],
+  ] as const)('maps Quiet, Eco and off to distinct readings %o', async (reading, speed, current, night) => {
+    const { airmega, purifier, accessory, client } = makeAccessory(
+      { readState: async () => reading }, { exposeModeSwitches: true });
+    await airmega.refresh();
+    expect(purifier.getCharacteristic(hap.Characteristic.RotationSpeed).value).toBe(speed);
+    expect(purifier.getCharacteristic(hap.Characteristic.CurrentAirPurifierState).value).toBe(current);
+    expect(accessory.getServiceById(hap.Service.Switch, 'night')!.getCharacteristic(hap.Characteristic.On).value).toBe(night);
+    if (reading.autoMode) {
+      await purifier.getCharacteristic(hap.Characteristic.TargetAirPurifierState).handleSetRequest(0);
+      expect(client.control).toHaveBeenCalledWith(device, '0003', '1');
+    }
+  });
+
+  it('does not send controls to a known offline device', async () => {
+    const { airmega, active, client } = makeAccessory({ readState: async () => state({ online: false }) });
+    await airmega.refresh();
+    await expect(active.handleSetRequest(1)).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    expect(client.control).not.toHaveBeenCalled();
+  });
+
+  it('shows No Response immediately after an offline rejection, until a successful poll', async () => {
+    const { airmega, active } = makeAccessory({ control: async () => {
+      throw new DeviceOfflineError();
+    } });
+    await airmega.refresh();
+    await expect(active.handleSetRequest(0)).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    await expect(active.handleGetRequest()).rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    await airmega.refresh();
+    expect(await active.handleGetRequest()).toBe(1);
+  });
+
+  it('ignores an older power response that arrives after the newer command', async () => {
+    const older = Promise.withResolvers<void>();
+    const control = vi.fn().mockReturnValueOnce(older.promise).mockResolvedValue(undefined);
+    const { airmega, active, log } = makeAccessory({ control });
+    await airmega.refresh();
+    const first = active.handleSetRequest(0);
+    await active.handleSetRequest(1);
+    older.resolve();
+    await first;
+    expect(await active.handleGetRequest()).toBe(1);
+    await airmega.refresh();
+    await airmega.refresh();
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it('warns once on persistent mismatch, without retrying power or polling early', async () => {
+    const { airmega, active, client, log } = makeAccessory();
+    await airmega.refresh();
+    await active.handleSetRequest(0);
+    expect(client.readState).toHaveBeenCalledTimes(1);
+    await airmega.refresh();
+    expect(log.warn).not.toHaveBeenCalled();
+    await airmega.refresh();
+    await airmega.refresh();
+    expect(log.warn).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/unconfirmed.*0001=0/i));
+    expect(active.value).toBe(1);
+    expect(client.control).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears verification after a delayed match, ignoring later changes', async () => {
+    const readState = vi.fn().mockResolvedValueOnce(state()).mockResolvedValueOnce(state({ isOn: false }))
+      .mockResolvedValue(state());
+    const { airmega, active, log } = makeAccessory({ readState });
+    await active.handleSetRequest(0);
+    for (let i = 0; i < 4; i++) {
+      await airmega.refresh();
+    }
+    expect(log.warn).not.toHaveBeenCalled();
   });
 });

@@ -1,0 +1,87 @@
+<style>
+  #coway { padding: 1rem 0; border-bottom: 1px solid currentColor; margin-bottom: 1rem }
+  #coway h2 { font-size: 1.2rem; font-weight: 650 }
+  #coway p { max-width: 54ch; margin-bottom: .8rem }
+  #approval:not([hidden]) { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center }
+  #approval img { border-radius: .45rem; border: 1px solid #b6ced3 }
+  #coway-code { display: block; font: 600 1.45rem ui-monospace, monospace; letter-spacing: .08em;
+    color: #093e48; background: #dff6f3; padding: .35em .6em; width: fit-content; margin: .3rem 0 .9rem; user-select: all }
+  #coway .primary { background: #086371; color: white }
+  #coway .primary:hover { background: #064c57 }
+  #coway :focus-visible { outline: 3px solid #329cad; outline-offset: 3px }
+</style>
+<section id="coway" aria-labelledby="coway-title">
+  <h2 id="coway-title">Coway ID</h2>
+  <p id="message" role="status">Checking sign-in…</p>
+  <div id="approval" hidden>
+    <img id="qr" width="140" height="140" alt="Scan to approve Homebridge on Coway’s website">
+    <div>
+      Your code
+      <output id="coway-code"></output>
+      <a id="approve" class="btn primary" target="_blank" rel="noopener noreferrer">Open Coway ID &#8599;</a>
+    </div>
+  </div>
+  <button id="action" type="button" class="btn primary" hidden>Sign in</button>
+</section>
+<script>
+(async () => {
+  const hb = window.homebridge;
+  const byId = id => document.getElementById(id);
+  const button = byId('action');
+  const message = byId('message');
+  const descriptions = {
+    required: 'Approve Homebridge on Coway’s website to connect your purifiers.',
+    pending: 'Scan this QR code or open Coway ID. Check that the code matches before you approve Homebridge.',
+    connected: 'Signed in to Coway. Save your settings to finish setup.',
+    signedOut: 'Signed out. Sign in again to reconnect your purifiers.',
+    denied: 'Permission was declined. Sign in again to request a new code.',
+    expired: 'This code expired. Sign in again for a new one.',
+    error: 'Could not check Coway ID. Check your connection and try again.'
+  };
+  async function request(action) {
+    button.disabled = true;
+    const result = await hb.request('/' + action).catch(() => ({ state: 'error' }));
+    const state = result.state;
+    const pending = state === 'pending';
+    const connected = state === 'connected';
+    const failedLogout = state === 'error' && action === 'signOut';
+    const text = failedLogout ? 'Could not confirm sign-out. Try signing out again.' : descriptions[state];
+    if (message.textContent !== text) message.textContent = text;
+    byId('approval').hidden = !pending;
+    button.hidden = pending;
+    if (pending) {
+      byId('qr').src = result.qr;
+      byId('coway-code').textContent = result.code;
+      byId('approve').href = result.url;
+      setTimeout(() => request('check'), result.retryMs);
+      return;
+    }
+    byId('approve').removeAttribute('href');
+    byId('qr').removeAttribute('src');
+    byId('coway-code').textContent = '';
+    const signOut = connected || failedLogout;
+    button.className = signOut ? 'btn btn-outline-danger' : 'btn primary';
+    button.textContent = signOut ? 'Sign out' : state === 'error' ? 'Retry' : 'Sign in';
+    button.onclick = () => request(signOut ? 'signOut' : state === 'error' ? 'check' : 'start');
+    button.disabled = false;
+  }
+
+  try {
+    const blocks = await hb.getPluginConfig();
+    if (!blocks.length) blocks.push({ platform: 'CowayAirmega', name: 'Coway Airmega' });
+    for (const block of blocks) {
+      // Homebridge merges the block. Clear existing keys so JSON omits them on save.
+      for (const key of ['username', 'password', 'skipPasswordChange', 'pollIntervalSeconds']) {
+        if (key in block) block[key] = undefined;
+      }
+    }
+    await hb.updatePluginConfig(blocks);
+    hb.showSchemaForm();
+    await request('check');
+  } catch {
+    message.textContent = 'Could not load settings. Close and reopen the plugin settings.';
+  } finally {
+    hb.hideSpinner();
+  }
+})();
+</script>

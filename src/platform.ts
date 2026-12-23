@@ -3,17 +3,11 @@ import type {
 } from 'homebridge';
 
 import { CowayClient, type PurifierDevice } from './cowayClient.js';
-import { CowayAuthError, PasswordExpiredError, RateLimitedError } from './errors.js';
+import { DeviceFlow } from './cowayAuth.js';
 import { AirmegaAccessory } from './platformAccessory.js';
-import {
-  DEFAULT_POLL_INTERVAL_S, MAX_DISCOVERY_RETRY_S, MIN_POLL_INTERVAL_S, PLATFORM_NAME, PLUGIN_NAME,
-} from './settings.js';
+import { MAX_DISCOVERY_RETRY_S, PLATFORM_NAME, PLUGIN_NAME, POLL_INTERVAL_MS } from './settings.js';
 
 interface CowayConfig extends PlatformConfig {
-  username?: string;
-  password?: string;
-  skipPasswordChange?: boolean;
-  pollIntervalSeconds?: number;
   exposeLight?: boolean;
   exposeModeSwitches?: boolean;
   lightConvention?: 'auto' | 'onOff' | 'mode';
@@ -24,12 +18,12 @@ export class CowayPlatform implements DynamicPlatformPlugin {
   public readonly Characteristic: typeof Characteristic;
   public readonly accessories: PlatformAccessory[] = [];
 
-  private readonly client?: CowayClient;
-  private readonly pollIntervalMs: number;
+  private readonly auth: DeviceFlow;
+  private discoveredSession?: string;
   private timer?: NodeJS.Timeout;
-  private retryTimer?: NodeJS.Timeout;
+  private stopped = false;
+  private lastPrompt?: string;
   private discoveryAttempts = 0;
-  private polling = false;
   private readonly managed: AirmegaAccessory[] = [];
 
   constructor(
@@ -40,31 +34,11 @@ export class CowayPlatform implements DynamicPlatformPlugin {
     this.Service = api.hap.Service;
     this.Characteristic = api.hap.Characteristic;
 
-    // Coway polls are several HTTPS round-trips each; a fast interval both
-    // wastes the account's rate budget and slows every HomeKit read.
-    // A hand-edited config can hold anything; setInterval(NaN) fires every 1ms.
-    let requested = Number(config.pollIntervalSeconds ?? DEFAULT_POLL_INTERVAL_S);
-    if (!Number.isFinite(requested)) {
-      log.warn(`Ignoring pollIntervalSeconds "${config.pollIntervalSeconds}"; using ${DEFAULT_POLL_INTERVAL_S}s.`);
-      requested = DEFAULT_POLL_INTERVAL_S;
-    }
-    this.pollIntervalMs = Math.max(MIN_POLL_INTERVAL_S, requested) * 1000;
-
-    if (!config.username || !config.password) {
-      this.log.error('No Coway IoCare username/password configured; the platform will stay idle.');
-      return;
-    }
-    this.client = new CowayClient(config.username, config.password, undefined, {
-      skipPasswordChange: config.skipPasswordChange ?? true,
-      onPasswordChangeDeferred: () => log.warn(
-        'Coway asked for a password change (its 60-day policy); deferred it. '
-          + 'Change the password in the IoCare+ app when convenient, then update this config.'),
-    });
-
-    api.on('didFinishLaunching', () => void this.discover());
+    this.auth = new DeviceFlow(api.user.storagePath());
+    api.on('didFinishLaunching', () => void this.tick('launch'));
     api.on('shutdown', () => {
-      clearInterval(this.timer);
-      clearTimeout(this.retryTimer);
+      this.stopped = true;
+      clearTimeout(this.timer);
     });
   }
 
@@ -73,42 +47,63 @@ export class CowayPlatform implements DynamicPlatformPlugin {
     this.accessories.push(accessory);
   }
 
-  private async discover(): Promise<void> {
-    const client = this.client;
-    if (!client) {
-      return;
-    }
-
-    // Reached through api.hap rather than imported: homebridge is a
-    // devDependency, so importing a value from it is not runtime-safe.
-    const purifierCategory = this.api.hap.Categories.AIR_PURIFIER;
-
-    let devices: PurifierDevice[];
+  /** Schedule only after the previous operation finishes. Approval polling
+   * follows Coway ID's interval and never triggers a device read until signed in. */
+  private async tick(action: 'launch' | 'bridge' = 'bridge'): Promise<void> {
+    let delay = POLL_INTERVAL_MS;
     try {
-      devices = await client.listPurifiers();
-    } catch (err) {
-      this.log.error(`Could not list Coway devices: ${(err as Error).message}`);
-      if (err instanceof RateLimitedError || err instanceof CowayAuthError
-        || err instanceof PasswordExpiredError) {
-        // Another attempt cannot succeed and would count towards a lockout.
-        this.log.error('Not retrying until Homebridge restarts.');
+      const status = await this.auth.status(action);
+      if (status.state !== 'connected') {
+        for (const accessory of this.managed) {
+          accessory.disconnect();
+        }
+        if (status.state === 'pending') {
+          if (this.lastPrompt !== status.code) {
+            this.log.info(`Approve Homebridge at ${status.url} with code ${status.code}. Keep this code private.`);
+            this.lastPrompt = status.code;
+          }
+          delay = status.retryMs;
+        } else if (this.lastPrompt !== status.state) {
+          this.log.warn('Coway is disconnected. Open Coway Airmega settings to sign in.');
+          this.lastPrompt = status.state;
+        }
         return;
       }
-      // Usually a network blip or a Coway outage at boot: back off and retry,
-      // rather than leaving cached accessories unwired until a manual restart.
-      const delayMs = Math.min(
-        this.pollIntervalMs * 2 ** this.discoveryAttempts++, MAX_DISCOVERY_RETRY_S * 1000);
-      this.log.warn(`Retrying device discovery in ${Math.round(delayMs / 1000)}s.`);
-      this.retryTimer = setTimeout(() => void this.discover(), delayMs);
-      return;
+      this.lastPrompt = undefined;
+      if (this.discoveredSession !== status.sessionId) {
+        for (const accessory of this.managed) {
+          accessory.disconnect();
+        }
+        await this.discover(status.sessionId);
+        this.discoveredSession = status.sessionId;
+        this.discoveryAttempts = 0;
+      }
+      for (const accessory of this.managed) {
+        await accessory.refresh();
+      }
+    } catch (error) {
+      delay = Math.min(POLL_INTERVAL_MS * 2 ** this.discoveryAttempts++, MAX_DISCOVERY_RETRY_S * 1000);
+      this.log.error(`Coway sign-in or discovery failed: ${(error as Error).message}. Retrying in ${delay / 1000}s.`);
+    } finally {
+      if (!this.stopped) {
+        this.timer = setTimeout(() => void this.tick(), delay);
+      }
     }
+  }
+
+  private async discover(sessionId: string): Promise<void> {
+    const client = new CowayClient({
+      accessToken: (rejected) => this.auth.accessToken(rejected, sessionId),
+    });
+    const purifierCategory = this.api.hap.Categories.AIR_PURIFIER;
+    let devices: PurifierDevice[] = await client.listPurifiers();
     // Coway can list one purifier under more than one place; registering the
     // same UUID twice throws.
     devices = [...new Map(devices.map((d) => [d.deviceSerial, d])).values()];
 
+    this.managed.length = 0;
     if (!devices.length) {
       this.log.warn('No air purifiers found on this Coway account.');
-      return;
     }
 
     for (const device of devices) {
@@ -133,6 +128,7 @@ export class CowayPlatform implements DynamicPlatformPlugin {
         accessory.context.device = device;
         this.managed.push(new AirmegaAccessory(this, accessory, client, device));
         this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+        this.accessories.push(accessory);
         this.log.info(`Added ${device.nickname} (${device.productModel})`);
       }
     }
@@ -142,26 +138,10 @@ export class CowayPlatform implements DynamicPlatformPlugin {
     const stale = this.accessories.filter((a) => !live.has(a.UUID));
     if (stale.length) {
       this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, stale);
-      this.log.info(`Removed ${stale.length} purifier(s) no longer on the account.`);
-    }
-
-    await this.poll();
-    this.timer = setInterval(() => void this.poll(), this.pollIntervalMs);
-  }
-
-  /** One cloud read per device per tick, shared by all of its characteristics. */
-  private async poll(): Promise<void> {
-    // A slow Coway can outlast the interval; overlapping polls only add load.
-    if (this.polling) {
-      return;
-    }
-    this.polling = true;
-    try {
-      for (const accessory of this.managed) {
-        await accessory.refresh();
+      for (const accessory of stale) {
+        this.accessories.splice(this.accessories.indexOf(accessory), 1);
       }
-    } finally {
-      this.polling = false;
+      this.log.info(`Removed ${stale.length} purifier(s) no longer on the account.`);
     }
   }
 }

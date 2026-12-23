@@ -1,231 +1,195 @@
-import { CowayAuthError, CowayError, PasswordExpiredError, RateLimitedError } from './errors.js';
-import {
-  CLIENT_ID, CLIENT_NAME, Endpoint, REQUEST_TIMEOUT_MS, TOKEN_TTL_MS, USER_AGENT,
-} from './settings.js';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import * as oauth from 'oauth4webapi';
+import lockfile from 'proper-lockfile';
+import writeAtomic from 'write-file-atomic';
 
-export interface Tokens {
-  accessToken: string;
-  refreshToken: string;
-  /** Epoch milliseconds at which the access token stops being valid. */
-  expiresAt: number;
-}
+import { CowayAuthError } from './errors.js';
+import { PLUGIN_NAME, REQUEST_TIMEOUT_MS, TOKEN_REFRESH_MARGIN_MS } from './settings.js';
 
-/**
- * Minimal cookie store for the Keycloak login hop. Node's fetch has no cookie
- * jar, and the credential POST must echo back the session cookies set by the
- * login page or Keycloak rejects it as a stale form.
- */
-export class CookieJar {
-  private readonly cookies = new Map<string, string>();
+// Public client issued for this plugin. Endpoints from Coway ID discovery.
+const client = { client_id: 'ha-plugin-snst-prd-HviqmJQ0' };
+const issuer = 'https://id.coway.com';
+const base = issuer + '/r2/authorization/oidc';
+const server = {
+  issuer, device_authorization_endpoint: base + '/device_authorization',
+  token_endpoint: base + '/token', revocation_endpoint: base + '/token/revoke',
+};
+const options = () => ({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
 
-  absorb(res: Response): void {
-    for (const raw of res.headers.getSetCookie?.() ?? []) {
-      const [pair] = raw.split(';');
-      const eq = pair.indexOf('=');
-      if (eq > 0) {
-        this.cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
-      }
-    }
+type Idle = 'required' | 'denied' | 'expired' | 'signedOut';
+type Tokens = { accessToken: string; refreshToken: string; expiresAt: number };
+type Challenge = { deviceCode: string; code: string; url: string; expiresAt: number; intervalMs: number; nextPoll: number };
+type Session = { deviceId: string } & ({ state: Idle } | { state: 'pending'; grant: Challenge } | { state: 'connected'; sessionId: string; tokens: Tokens });
+type Waiting = { state: Idle } | { state: 'pending'; code: string; url: string; retryMs: number };
+type SignInStatus = Waiting | { state: 'connected' };
+type BridgeStatus = Waiting | { state: 'connected'; sessionId: string };
+
+function connected(deviceId: string, response: oauth.TokenEndpointResponse, previous?: Extract<Session, { state: 'connected' }>): Session {
+  const refreshToken = response.refresh_token ?? previous?.tokens.refreshToken;
+  if (!refreshToken || !response.expires_in) {
+    throw new CowayAuthError('Coway did not return a renewable session.');
   }
-
-  header(): string {
-    return [...this.cookies].map(([k, v]) => `${k}=${v}`).join('; ');
-  }
-}
-
-export function decodeEntities(value: string): string {
-  return value.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x3D;/g, '=');
-}
-
-/**
- * Pull a form's action URL out of raw HTML. Keycloak emits the id and action in
- * varying order, so we locate the tag by id first, then read its action.
- */
-export function findFormAction(html: string, formId: string): string | null {
-  const tags = html.match(/<form\b[^>]*>/gi) ?? [];
-  for (const tag of tags) {
-    if (!new RegExp(`id=["']${formId}["']`, 'i').test(tag)) {
-      continue;
-    }
-    const action = tag.match(/action=["']([^"']+)["']/i);
-    if (action) {
-      return decodeEntities(action[1]);
-    }
-  }
-  return null;
-}
-
-/** Coway's 60-day policy interrupts the login with this page. */
-function isPasswordChangePage(html: string): boolean {
-  const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '').trim();
-  return title === 'Coway - Password change message';
-}
-
-function isHtml(res: Response): boolean {
-  return (res.headers.get('content-type') ?? '').includes('text/html');
-}
-
-/**
- * Coway returns login failures as a rendered page, not an HTTP error, so the
- * body has to be inspected before we look for an auth code.
- */
-export function detectLoginProblem(html: string): void {
-  if (isPasswordChangePage(html)) {
-    throw new PasswordExpiredError(
-      'Coway is demanding a password change (its 60-day policy). Log in to the IoCare app, ' +
-        'change the password, then update this plugin\'s configuration.',
-    );
-  }
-  if (/Your ID or password is incorrect/i.test(html)) {
-    throw new CowayAuthError('Coway rejected the username or password.');
-  }
-}
-
-export interface LoginOptions {
-  /**
-   * Answer Coway's 60-day password-change page with "change next time", as the
-   * IoCare app lets a person do. Otherwise the plugin stops working until the
-   * password is changed.
-   */
-  skipPasswordChange?: boolean;
-  /** Told when a password change was deferred, so the user can be reminded. */
-  onPasswordChangeDeferred?: () => void;
-}
-
-async function exchange(body: Record<string, string>, path: string): Promise<Tokens> {
-  const res = await fetch(`${Endpoint.BASE}${path}`, {
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'user-agent': USER_AGENT,
-      'accept-language': 'en-US,en;q=0.9',
-    },
-    body: JSON.stringify(body),
-  });
-
-  const payload = (await res.json()) as {
-    data?: { accessToken?: string; refreshToken?: string };
-    error?: { message?: string };
+  return {
+    state: 'connected', deviceId, sessionId: previous?.sessionId ?? randomUUID(),
+    tokens: { accessToken: response.access_token, refreshToken, expiresAt: Date.now() + response.expires_in * 1000 },
   };
-
-  const message = payload.error?.message;
-  if (message?.includes('invalid_grant')) {
-    // Coway blocks an account for ~24h after repeated failures. Retrying deepens it.
-    throw new RateLimitedError(
-      'Coway refused the token exchange (invalid_grant). The account is likely temporarily ' +
-        'blocked; wait 24 hours and confirm the IoCare app still signs in.',
-    );
-  }
-
-  const accessToken = payload.data?.accessToken;
-  const refreshToken = payload.data?.refreshToken;
-  if (!accessToken || !refreshToken) {
-    throw new CowayError(`Coway returned no tokens${message ? `: ${message}` : '.'}`);
-  }
-
-  return { accessToken, refreshToken, expiresAt: Date.now() + TOKEN_TTL_MS };
 }
 
-/** Perform the full OAuth login and return a fresh token pair. */
-export async function login(
-  username: string, password: string, options: LoginOptions = {},
-): Promise<Tokens> {
-  const jar = new CookieJar();
-
-  const authUrl = new URL(Endpoint.OAUTH);
-  authUrl.search = new URLSearchParams({
-    auth_type: '0',
-    response_type: 'code',
-    client_id: CLIENT_ID,
-    redirect_uri: Endpoint.REDIRECT,
-    ui_locales: 'en',
-  }).toString();
-
-  const pageRes = await fetch(authUrl, {
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    headers: {
-      'user-agent': USER_AGENT,
-      accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'accept-language': 'en',
-    },
-  });
-  if (!pageRes.ok) {
-    throw new CowayError(`Coway login page returned ${pageRes.status}.`);
+async function begin(deviceId: string): Promise<Session> {
+  const res = await oauth.deviceAuthorizationRequest(server, client, oauth.None(), {
+    scope: 'openid offline_access device', device_id: deviceId, device_name: 'Homebridge Coway',
+  }, options());
+  const data = await oauth.processDeviceAuthorizationResponse(server, client, res);
+  const url = data.verification_uri_complete ?? data.verification_uri;
+  if (new URL(url).origin !== issuer) {
+    throw new CowayAuthError('Unexpected Coway verification site.');
   }
-  jar.absorb(pageRes);
+  const intervalMs = (data.interval ?? 5) * 1000;
+  return {
+    state: 'pending', deviceId,
+    grant: {
+      deviceCode: data.device_code, code: data.user_code, url,
+      expiresAt: Date.now() + data.expires_in * 1000, intervalMs, nextPoll: Date.now() + intervalMs,
+    },
+  };
+}
 
-  const loginUrl = findFormAction(await pageRes.text(), 'kc-form-login');
-  if (!loginUrl) {
-    throw new CowayError('Coway did not return a login form.');
+async function poll(deviceId: string, grant: Challenge): Promise<Session> {
+  try {
+    const res = await oauth.deviceCodeGrantRequest(server, client, oauth.None(), grant.deviceCode, options());
+    return connected(deviceId, await oauth.processDeviceCodeResponse(server, client, res));
+  } catch (error) {
+    if (!(error instanceof oauth.ResponseBodyError)) {
+      throw error;
+    }
+    switch (error.error) {
+    case 'access_denied': return { state: 'denied', deviceId };
+    case 'expired_token': return { state: 'expired', deviceId };
+    case 'slow_down': grant.intervalMs += 5000; break;
+    case 'authorization_pending': break;
+    default: throw new CowayAuthError('Coway could not approve this sign-in.');
+    }
+    grant.nextPoll = Date.now() + grant.intervalMs;
+    return { state: 'pending', deviceId, grant };
+  }
+}
+
+/** The settings server and bridge are separate processes. Serialize changes
+ * across both so they share one challenge and sign-out wins over refresh. */
+export class DeviceFlow {
+  private readonly dir: string;
+  private readonly file: string;
+
+  constructor(storagePath: string) {
+    this.dir = join(storagePath, PLUGIN_NAME);
+    this.file = join(this.dir, 'session.json');
   }
 
-  const submitRes = await fetch(loginUrl, {
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    method: 'POST',
-    headers: {
-      'content-type': 'application/x-www-form-urlencoded',
-      'user-agent': USER_AGENT,
-      cookie: jar.header(),
-    },
-    body: new URLSearchParams({
-      clientName: CLIENT_NAME,
-      termAgreementStatus: '',
-      idp: '',
-      username,
-      password,
-      rememberMe: 'on',
-    }),
-    redirect: 'follow',
-  });
+  private async read(): Promise<Session> {
+    try {
+      return JSON.parse(await readFile(this.file, 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+      return { state: 'required', deviceId: randomUUID() };
+    }
+  }
 
-  let finalRes = submitRes;
-  if (isHtml(submitRes)) {
-    const html = await submitRes.clone().text();
-    const skipUrl = options.skipPasswordChange && isPasswordChangePage(html)
-      ? findFormAction(html, 'kc-password-change-form')
-      : null;
-    if (skipUrl) {
-      options.onPasswordChangeDeferred?.();
-      jar.absorb(submitRes);
-      // The same form the IoCare app submits for "change next time". The field
-      // set matches cowayaio's and homebridge-airmega-iocare's.
-      finalRes = await fetch(skipUrl, {
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        method: 'POST',
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded',
-          'user-agent': USER_AGENT,
-          cookie: jar.header(),
-        },
-        body: new URLSearchParams({
-          cmd: 'change_next_time',
-          checkPasswordNeededYn: 'Y',
-          current_password: '',
-          new_password: '',
-          new_password_confirm: '',
-        }),
-        redirect: 'follow',
+  private async update(change: (current: Session) => Promise<Session>): Promise<Session> {
+    await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    const unlock = await lockfile.lock(this.dir, {
+      retries: { retries: 12, minTimeout: 50, maxTimeout: 2000 }, stale: 30000,
+    });
+    try {
+      const current = await this.read();
+      const next = await change(current);
+      if (next !== current) {
+        await writeAtomic(this.file, JSON.stringify(next), { mode: 0o600 });
+      }
+      return next;
+    } finally {
+      await unlock();
+    }
+  }
+
+  async status(action: 'bridge' | 'launch'): Promise<BridgeStatus>;
+  async status(action?: 'check' | 'start'): Promise<SignInStatus>;
+  async status(action: 'check' | 'start' | 'bridge' | 'launch' = 'check'): Promise<SignInStatus | BridgeStatus> {
+    const session = await this.update(async (s) => {
+      if (s.state === 'connected') {
+        return s;
+      }
+      if (s.state === 'pending') {
+        if (Date.now() >= s.grant.expiresAt) {
+          return action === 'launch' || action === 'start' ? begin(s.deviceId) : { state: 'expired', deviceId: s.deviceId };
+        }
+        return Date.now() >= s.grant.nextPoll ? poll(s.deviceId, s.grant) : s;
+      }
+      if (action === 'start' || (action === 'launch' && s.state !== 'signedOut')
+        || (action === 'bridge' && s.state === 'required')) {
+        return begin(s.deviceId);
+      }
+      return s;
+    });
+    if (session.state === 'connected') {
+      return action === 'bridge' || action === 'launch'
+        ? { state: 'connected', sessionId: session.sessionId }
+        : { state: 'connected' };
+    }
+    if (session.state !== 'pending') {
+      return { state: session.state };
+    }
+    const { code, url, nextPoll, expiresAt } = session.grant;
+    return { state: 'pending', code, url, retryMs: Math.max(250, Math.min(nextPoll, expiresAt) - Date.now()) };
+  }
+
+  async accessToken(rejected?: string, sessionId?: string): Promise<string> {
+    // An accessory from a previous account must never use a new account's token.
+    const checkSession = (s: Session) => {
+      if (s.state === 'connected' && sessionId && s.sessionId !== sessionId) {
+        throw new CowayAuthError('Coway sign-in changed. Waiting for rediscovery.');
+      }
+    };
+    const usable = (s: Session) => s.state === 'connected' && s.tokens.accessToken !== rejected
+      && s.tokens.expiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS;
+    let session = await this.read();
+    checkSession(session);
+    if (session.state === 'connected' && !usable(session)) {
+      session = await this.update(async (s) => {
+        checkSession(s);
+        if (s.state !== 'connected' || usable(s)) {
+          return s;
+        }
+        const refresh = s.tokens.refreshToken;
+        try {
+          const res = await oauth.refreshTokenGrantRequest(server, client, oauth.None(), refresh, options());
+          return connected(s.deviceId, await oauth.processRefreshTokenResponse(server, client, res), s);
+        } catch (error) {
+          if (error instanceof oauth.ResponseBodyError && error.error === 'invalid_grant') {
+            return { state: 'required', deviceId: s.deviceId };
+          }
+          throw error;
+        }
       });
     }
-    // Checked again after a deferral, so a second demand fails rather than loops.
-    if (isHtml(finalRes)) {
-      detectLoginProblem(await finalRes.clone().text());
+    if (session.state !== 'connected') {
+      throw new CowayAuthError('Sign in again in the Coway Airmega plugin settings.');
     }
+    return session.tokens.accessToken;
   }
 
-  const code = new URL(finalRes.url).searchParams.get('code');
-  if (!code) {
-    throw new CowayAuthError(
-      'Coway completed the login form but returned no authorization code. ' +
-        'Accounts that sign in with Google or Apple cannot be used by this plugin.',
-    );
+  async signOut(): Promise<void> {
+    await this.update(async (s) => {
+      if (s.state === 'connected') {
+        const res = await oauth.revocationRequest(server, client, oauth.None(), s.tokens.refreshToken, {
+          ...options(), additionalParameters: { token_type_hint: 'refresh_token' },
+        });
+        await oauth.processRevocationResponse(res);
+      }
+      return { state: 'signedOut', deviceId: s.deviceId };
+    });
   }
-
-  return exchange({ authCode: code, redirectUrl: Endpoint.REDIRECT }, '/com/token');
-}
-
-/** Trade a refresh token for a new pair. Coway rotates both. */
-export async function refresh(refreshToken: string): Promise<Tokens> {
-  return exchange({ refreshToken }, '/com/refresh-token');
 }

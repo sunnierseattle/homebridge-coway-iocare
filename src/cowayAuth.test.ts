@@ -1,157 +1,153 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DeviceFlow } from './cowayAuth.js';
+import { PLUGIN_NAME } from './settings.js';
 
-import { CookieJar, findFormAction, decodeEntities, detectLoginProblem, login, refresh } from './cowayAuth.js';
-import { CowayAuthError, PasswordExpiredError } from './errors.js';
+const challenge = {
+  device_code: 'private-code', user_code: 'ABCD-EFGH', interval: 5, expires_in: 600,
+  verification_uri: 'https://id.coway.com/approve', verification_uri_complete: 'https://id.coway.com/approve?code=ABCD-EFGH',
+};
+const token = { access_token: 'access', refresh_token: 'refresh', token_type: 'Bearer', expires_in: 3600 };
+const reply = (data: unknown, status = 200) => Response.json(data, { status });
+const fail = (error: string) => reply({ error }, 400);
 
-describe('CookieJar', () => {
-  const res = (cookies: string[]) =>
-    ({ headers: { getSetCookie: () => cookies } }) as unknown as Response;
-
-  it('collects cookies and renders them as a request header', () => {
-    const jar = new CookieJar();
-    jar.absorb(res(['AUTH_SESSION_ID=abc; Path=/; HttpOnly', 'KC_RESTART=xyz; Path=/']));
-    expect(jar.header()).toBe('AUTH_SESSION_ID=abc; KC_RESTART=xyz');
+describe('Coway ID device authorization', () => {
+  let root: string;
+  let auth: DeviceFlow;
+  const http = vi.fn();
+  const advance = (seconds: number) => vi.setSystemTime(Date.now() + seconds * 1000);
+  beforeEach(async () => {
+    // Lock staleness compares Date.now() to real filesystem mtimes. Advance
+    // from the past so a fresh concurrent lock never looks an hour old.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() - 7200_000 });
+    root = await mkdtemp(join(tmpdir(), 'coway-test-'));
+    auth = new DeviceFlow(root);
+    vi.stubGlobal('fetch', http.mockReset());
   });
-
-  it('lets a later value replace an earlier one for the same name', () => {
-    const jar = new CookieJar();
-    jar.absorb(res(['a=1']));
-    jar.absorb(res(['a=2']));
-    expect(jar.header()).toBe('a=2');
+  afterEach(async () => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    await rm(root, { recursive: true, force: true });
   });
+  async function connect() {
+    http.mockResolvedValueOnce(reply(challenge)).mockResolvedValueOnce(reply(token));
+    await auth.status('start');
+    advance(5);
+    expect(await auth.status()).toEqual({ state: 'connected' });
+  }
 
-  it('keeps values that themselves contain "=" intact', () => {
-    const jar = new CookieJar();
-    jar.absorb(res(['token=abc=def==; Path=/']));
-    expect(jar.header()).toBe('token=abc=def==');
-  });
-
-  it('is empty, not broken, when a response sets no cookies', () => {
-    const jar = new CookieJar();
-    jar.absorb({ headers: {} } as unknown as Response);
-    expect(jar.header()).toBe('');
-  });
-});
-
-describe('decodeEntities', () => {
-  it('unescapes the entities Keycloak puts in form action URLs', () => {
-    expect(decodeEntities('a?x=1&amp;y=2&#x3D;3')).toBe('a?x=1&y=2=3');
-  });
-});
-
-describe('findFormAction', () => {
-  it('finds the action regardless of attribute order', () => {
-    const html = '<form method="post" id="kc-form-login" action="https://x/y?a=1&amp;b=2">';
-    expect(findFormAction(html, 'kc-form-login')).toBe('https://x/y?a=1&b=2');
-  });
-
-  it('picks the right form when the page has several', () => {
-    const html = '<form id="other" action="/nope"></form><form action="/yes" id="kc-form-login"></form>';
-    expect(findFormAction(html, 'kc-form-login')).toBe('/yes');
-  });
-
-  it('returns null when the form is absent', () => {
-    expect(findFormAction('<html></html>', 'kc-form-login')).toBeNull();
-  });
-});
-
-describe('detectLoginProblem', () => {
-  it('flags bad credentials', () => {
-    const html = '<title>Login</title><p class="member_error_msg">Your ID or password is incorrect.</p>';
-    expect(() => detectLoginProblem(html)).toThrow(CowayAuthError);
-  });
-
-  it('flags the 60-day forced password change, which a headless login cannot clear', () => {
-    const html = '<title>Coway - Password change message</title>';
-    expect(() => detectLoginProblem(html)).toThrow(PasswordExpiredError);
-  });
-
-  it('passes a normal page through', () => {
-    expect(() => detectLoginProblem('<title>IoCare</title>')).not.toThrow();
-  });
-});
-
-describe('login', () => {
-  const html = (body: string) => ({
-    ok: true, status: 200, url: 'https://id.coway.com/page',
-    headers: new Headers({ 'content-type': 'text/html' }),
-    text: async () => body,
-    clone() {
-      return this;
-    },
-  });
-  const loginPage = html(
-    '<form id="kc-form-login" action="https://id.coway.com/login-actions/authenticate?x=1&amp;y=2">');
-  const passwordChangePage = html('<title>Coway - Password change message</title>' +
-    '<form id="kc-password-change-form" action="https://id.coway.com/login-actions/required-action?s=9">');
-  const redirectWithCode = {
-    ...html(''), url: 'https://iocare-redirect.iotsvc.coway.com/redirect_bridge_empty.html?code=CODE',
-    headers: new Headers({ 'content-type': 'text/plain' }),
-  };
-  const tokenResponse = { json: async () => ({ data: { accessToken: 'a', refreshToken: 'r' } }) };
-
-  afterEach(() => vi.unstubAllGlobals());
-
-  it('defers Coway\'s 60-day password change when allowed to, and finishes signing in', async () => {
-    const fetch = vi.fn()
-      .mockResolvedValueOnce(loginPage)
-      .mockResolvedValueOnce(passwordChangePage)
-      .mockResolvedValueOnce(redirectWithCode)
-      .mockResolvedValueOnce(tokenResponse);
-    vi.stubGlobal('fetch', fetch);
-
-    const onPasswordChangeDeferred = vi.fn();
-    await expect(login('u', 'p', { skipPasswordChange: true, onPasswordChangeDeferred }))
-      .resolves.toMatchObject({ accessToken: 'a' });
-    expect(onPasswordChangeDeferred).toHaveBeenCalledTimes(1);
-
-    const [url, init] = fetch.mock.calls[2];
-    expect(url).toBe('https://id.coway.com/login-actions/required-action?s=9');
-    expect(Object.fromEntries(init.body as URLSearchParams)).toEqual({
-      cmd: 'change_next_time', checkPasswordNeededYn: 'Y',
-      current_password: '', new_password: '', new_password_confirm: '',
+  it('shares a challenge between UI and bridge without leaking device codes or tokens', async () => {
+    http.mockResolvedValueOnce(reply(challenge));
+    const ui = new DeviceFlow(root);
+    const status = await auth.status('bridge');
+    expect(status).toMatchObject({ state: 'pending', code: challenge.user_code, url: challenge.verification_uri_complete });
+    expect(JSON.stringify(status)).not.toContain(challenge.device_code);
+    expect(await ui.status('start')).toEqual(status);
+    expect(http).toHaveBeenCalledTimes(1);
+    expect(Object.fromEntries(http.mock.calls[0][1].body)).toMatchObject({
+      scope: 'openid offline_access device', device_id: expect.any(String), client_id: expect.stringContaining('-prd-'),
     });
+    advance(5);
+    http.mockResolvedValueOnce(fail('authorization_pending')).mockResolvedValueOnce(fail('slow_down'));
+    await ui.status();
+    advance(5);
+    await auth.status('bridge');
+    advance(9);
+    await ui.status();
+    expect(http).toHaveBeenCalledTimes(3);
+    advance(1);
+    http.mockResolvedValueOnce(reply(token));
+    expect(await ui.status()).toEqual({ state: 'connected' });
+    expect(await auth.accessToken()).toBe('access');
+    expect(http.mock.calls[1][1].body.get('device_code')).toBe(challenge.device_code);
   });
 
-  it('reports the forced password change when not allowed to defer it', async () => {
-    vi.stubGlobal('fetch', vi.fn()
-      .mockResolvedValueOnce(loginPage)
-      .mockResolvedValueOnce(passwordChangePage));
-    await expect(login('u', 'p', { skipPasswordChange: false })).rejects.toThrow(PasswordExpiredError);
+  it('keeps a private, durable session and coalesces concurrent refresh across instances', async () => {
+    await connect();
+    const file = join(root, PLUGIN_NAME, 'session.json');
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    const restarted = new DeviceFlow(root);
+    expect(await restarted.accessToken()).toBe('access');
+    advance(3599);
+    http.mockResolvedValueOnce(reply({ ...token, access_token: 'fresh', refresh_token: undefined }));
+    expect(await Promise.all([auth.accessToken(), restarted.accessToken()])).toEqual(['fresh', 'fresh']);
+    expect(http).toHaveBeenCalledTimes(3);
+    expect(http.mock.calls[2][1].body.get('grant_type')).toBe('refresh_token');
+    expect(JSON.parse(await readFile(file, 'utf8')).tokens.refreshToken).toBe('refresh');
+    expect(await restarted.accessToken('access')).toBe('fresh');
   });
 
-  // A hung login never settles, so the poll waiting on it never finishes and
-  // every later poll is skipped: the purifier goes No Response with nothing logged.
-  it('sets a timeout on every login request, so a hung connection cannot stall polling', async () => {
-    const fetch = vi.fn()
-      .mockResolvedValueOnce(loginPage)
-      .mockResolvedValueOnce(passwordChangePage)
-      .mockResolvedValueOnce(redirectWithCode)
-      .mockResolvedValueOnce(tokenResponse);
-    vi.stubGlobal('fetch', fetch);
-
-    await login('u', 'p', { skipPasswordChange: true });
-
-    expect(fetch).toHaveBeenCalledTimes(4);
-    for (const [, init] of fetch.mock.calls) {
-      expect(init.signal).toBeInstanceOf(AbortSignal);
+  it('binds requests to a sign-in across refresh and rejects old handlers after a new approval', async () => {
+    await connect();
+    const first = await auth.status('bridge');
+    if (first.state !== 'connected') {
+      throw new Error('Expected approval');
     }
+    expect(first.sessionId).toBeTruthy();
+    http.mockResolvedValueOnce(reply({ ...token, access_token: 'next' }));
+    await auth.accessToken('access', first.sessionId);
+    expect(await auth.status('bridge')).toEqual(first);
+    http.mockResolvedValueOnce(new Response(null, { status: 200 }));
+    await auth.signOut();
+    await connect();
+    await expect(auth.accessToken(undefined, first.sessionId)).rejects.toThrow(/sign.in/i);
   });
 
-  it('sets a timeout on token refresh', async () => {
-    const fetch = vi.fn().mockResolvedValueOnce(tokenResponse);
-    vi.stubGlobal('fetch', fetch);
-
-    await refresh('r');
-
-    expect(fetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+  it('keeps tokens on transient failure and prompts again on invalid_grant', async () => {
+    await connect();
+    http.mockRejectedValueOnce(new Error('network failure')).mockResolvedValueOnce(fail('invalid_grant'));
+    await expect(auth.accessToken('access')).rejects.toThrow();
+    expect(await auth.status()).toEqual({ state: 'connected' });
+    await expect(auth.accessToken('access')).rejects.toThrow(/sign in/i);
+    await expect(auth.accessToken()).rejects.toThrow(/sign in/i);
+    http.mockResolvedValueOnce(reply(challenge));
+    expect((await auth.status('bridge')).state).toBe('pending');
   });
 
-  it('does not loop if Coway asks again after the deferral', async () => {
-    vi.stubGlobal('fetch', vi.fn()
-      .mockResolvedValueOnce(loginPage)
-      .mockResolvedValueOnce(passwordChangePage)
-      .mockResolvedValueOnce(passwordChangePage));
-    await expect(login('u', 'p', { skipPasswordChange: true })).rejects.toThrow(PasswordExpiredError);
+  it.each(['access_denied', 'expired_token'])('stops requesting codes after %s until asked', async (error) => {
+    http.mockResolvedValueOnce(reply(challenge)).mockResolvedValueOnce(fail(error));
+    await auth.status('start');
+    advance(5);
+    expect((await auth.status()).state).toBe(error === 'access_denied' ? 'denied' : 'expired');
+    await auth.status('bridge');
+    expect(http).toHaveBeenCalledTimes(2);
+  });
+
+  it('allows a headless restart to request a new code after expiry, without automatic renewal', async () => {
+    http.mockResolvedValueOnce(reply(challenge)).mockResolvedValueOnce(reply({ ...challenge, user_code: 'FRESH' }));
+    await auth.status('bridge');
+    advance(601);
+    expect((await auth.status('bridge')).state).toBe('expired');
+    expect((await auth.status('bridge')).state).toBe('expired');
+    expect(await new DeviceFlow(root).status('launch')).toMatchObject({ state: 'pending', code: 'FRESH' });
+  });
+
+  it('expires locally without another token request', async () => {
+    http.mockResolvedValueOnce(reply(challenge));
+    await auth.status('start');
+    advance(600);
+    expect((await auth.status()).state).toBe('expired');
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it('revokes on sign out, stays signed out and retains the installation ID', async () => {
+    await connect();
+    http.mockResolvedValueOnce(new Response(null, { status: 200 }));
+    await new DeviceFlow(root).signOut();
+    expect(http.mock.calls[2][1].body.get('token')).toBe('refresh');
+    expect((await auth.status('bridge')).state).toBe('signedOut');
+    await expect(auth.accessToken()).rejects.toThrow(/sign in/i);
+    http.mockResolvedValueOnce(reply(challenge));
+    await auth.status('start');
+    expect(http.mock.calls[3][1].body.get('device_id')).toBe(http.mock.calls[0][1].body.get('device_id'));
+  });
+
+  it('keeps the session available for a retry if revocation fails', async () => {
+    await connect();
+    http.mockResolvedValueOnce(reply({}, 503));
+    await expect(auth.signOut()).rejects.toThrow();
+    expect(await auth.accessToken()).toBe('access');
   });
 });
