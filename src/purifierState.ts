@@ -20,9 +20,10 @@ export interface IaqInfo extends IaqReading {
 /** What Coway's JSON API says about a device on one poll. */
 export interface DeviceSnapshot {
   status: AttributeMap;
+  relative?: boolean;
   /** Undefined when iaq-info returned no data. */
   iaq?: IaqInfo;
-  /** False when Coway reports the device offline (iaq-info code F1014). */
+  /** False when Coway reports the device offline. */
   online: boolean;
 }
 
@@ -51,9 +52,10 @@ export interface PurifierState {
   rapidMode: boolean;
   ecoMode: boolean;
   fanSpeed: number;
+  manualMode: boolean;
   /** Raw attribute 0007. Its meaning depends on the model's convention. */
   lightRaw?: number;
-  /** Undefined on models that accept a lock command but never report it (400S). */
+  /** Undefined when Coway does not report the lock. */
   buttonLock?: boolean;
   online: boolean;
   /** Percent of filter life remaining, or undefined when unreported. */
@@ -101,7 +103,8 @@ export function parsePurifierState(snapshot: DeviceSnapshot, filters?: FilterRea
   const { status, iaq, online } = snapshot;
   const mode = String(num(status[Attr.MODE]));
   const lock = num(status[Attr.LOCK]);
-  const readings = iaq ? [iaq, ...(iaq.iaqList ?? [])] : [];
+  const grade = snapshot.relative ? num(status['000E'] ?? status['002F']) : iaq?.iaqGrade;
+  const readings = iaq && !snapshot.relative ? [iaq, ...(iaq.iaqList ?? [])] : [];
   const pm = (type: string) => readings.find((r) => r.pmType === type)?.iaqValue;
 
   return {
@@ -112,13 +115,13 @@ export function parsePurifierState(snapshot: DeviceSnapshot, filters?: FilterRea
     nightMode: mode === Mode.NIGHT,
     rapidMode: mode === Mode.RAPID,
     ecoMode: mode === Mode.ECO,
-    // Raw level: 0 in night mode, which speedStep places as Sleep.
+    manualMode: mode === '0',
     fanSpeed: num(status[Attr.FAN_SPEED]) ?? 0,
     lightRaw: num(status[Attr.LIGHT]),
     buttonLock: lock === undefined ? undefined : lock === 1,
     online,
     ...filterLife(filters),
-    aqGrade: iaq?.iaqGrade,
+    aqGrade: grade && [1, 2, 3, 4].includes(grade) ? grade : undefined,
     capabilities: {},
     pm10: pm('pm10'),
     pm25: pm('pm25'),
@@ -129,13 +132,23 @@ export function parsePurifierState(snapshot: DeviceSnapshot, filters?: FilterRea
  * The 400S panel offers one airflow ladder, Sleep then Low, Medium and High
  * (its manual: "select the air speed or Sleep mode"), so the HomeKit slider
  * does too: steps 1-4, with 0 for off. Coway models Sleep as a mode (2) that
- * reports fan 0, not as a fan level, which is why it needs placing here.
+ * also shares fan level 0 with Auto Quiet. Eco is powered but idle.
  */
-export function speedStep(s: Pick<PurifierState, 'nightMode' | 'fanSpeed'>): number {
-  if (s.nightMode) {
+export function speedStep(
+  s: Pick<PurifierState, 'isOn' | 'nightMode' | 'autoMode' | 'ecoMode' | 'fanSpeed'>,
+): number {
+  if (!s.isOn || s.ecoMode) {
+    return 0;
+  }
+  if (s.nightMode || (s.autoMode && s.fanSpeed === 0)) {
     return 1;
   }
   return s.fanSpeed > 0 ? Math.min(s.fanSpeed, 3) + 1 : 0;
+}
+
+export function currentActivity(s: PurifierState): number {
+  // HomeKit INACTIVE, IDLE (automatic standby), PURIFYING_AIR.
+  return !s.isOn ? 0 : s.ecoMode ? 1 : 2;
 }
 
 /** A speed step as a HomeKit slider position: 25, 50, 75 or 100. */
@@ -210,6 +223,19 @@ export function detectLightConvention(raw: number | undefined): LightConvention 
 export interface Command {
   attribute: string;
   value: string;
+}
+
+export function commandMatches(s: PurifierState, { attribute, value }: Command): boolean {
+  switch (attribute) {
+  case Attr.POWER: return s.isOn === (value === '1');
+  case Attr.FAN_SPEED: return s.isOn && s.manualMode && s.fanSpeed === Number(value);
+  case Attr.MODE:
+    return s.isOn && (value === Mode.AUTO ? s.autoMode : value === Mode.NIGHT ? s.nightMode
+      : value === Mode.RAPID ? s.rapidMode : value === Mode.ECO && s.ecoMode);
+  case Attr.LIGHT: return s.lightRaw === Number(value);
+  case Attr.LOCK: return s.buttonLock === (value === '1');
+  default: return false;
+  }
 }
 
 /**

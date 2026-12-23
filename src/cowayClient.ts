@@ -1,9 +1,11 @@
+import { usesRelativeSensor } from './models.js';
 import type { DeviceFlow } from './cowayAuth.js';
-import { CowayError, DeviceAccessError, ServerMaintenanceError } from './errors.js';
+import { CowayError, DeviceAccessError, DeviceOfflineError, ServerMaintenanceError } from './errors.js';
 import {
   parsePurifierState, type FilterReading, type IaqInfo, type PurifierState,
 } from './purifierState.js';
 import {
+  Attr,
   Endpoint,
   PURIFIER_CATEGORY,
   REGION,
@@ -40,7 +42,7 @@ const SUPPLIES_TTL_MS = 10 * 60 * 1000;
 const OK = 'S1000';
 /** Service under maintenance. */
 const MAINTENANCE = 'M1000';
-/** iaq-info's answer for a device that is offline. */
+/** The device went offline, possibly during a read or command. */
 const DEVICE_OFFLINE = 'F1014';
 /** Supply states Coway says not to display a remaining life for. */
 const HIDDEN_SUPPLY = new Set(['NONE', 'UNAVAILABLE']);
@@ -131,7 +133,10 @@ export class CowayClient {
    * would yield an empty state, which looks like a purifier that turned off.
    */
   private async getJson(url: URL | string): Promise<Json> {
-    const body = await this.getEnvelope(url);
+    return this.requireSuccess(url, await this.getEnvelope(url));
+  }
+
+  private requireSuccess(url: URL | string, body: Json): Json {
     if (body.code !== undefined && body.code !== OK) {
       const path = new URL(url).pathname;
       throw new CowayError(`Coway answered ${body.code} (${body.message ?? 'no message'}) for ${path}.`);
@@ -188,23 +193,42 @@ export class CowayClient {
     return found;
   }
 
-  /**
-   * Read live state from Coway's JSON API: the status attributes, then air
-   * quality and filter life. Only the status read is required; the other two
-   * fill in what they can.
-   */
+  /** Offline units can still return a complete but stale status. */
   async readState(device: PurifierDevice): Promise<PurifierState> {
-    const statusBody = await this.getJson(`${Endpoint.BASE}/com/devices/${device.deviceSerial}/status`);
-    const status = (statusBody.data?.statusInfo?.attributes ?? {}) as Record<string, number | string>;
+    const base = `${Endpoint.BASE}/com/devices/${device.deviceSerial}`;
+    const offline = () => parsePurifierState({ status: {}, online: false });
+    const read = async (path: string) => {
+      const url = `${base}/${path}`;
+      const body = await this.getEnvelope(url);
+      return body.code === DEVICE_OFFLINE ? undefined : this.requireSuccess(url, body);
+    };
+    const connection = await read('connection');
+    if (!connection) {
+      return offline();
+    }
+    if (typeof connection.data?.isConnection !== 'boolean') {
+      throw new CowayError('Missing Coway connection status.');
+    }
+    if (!connection.data.isConnection) {
+      return offline();
+    }
 
-    const { iaq, online } = await this.readAirQuality(device);
-    return parsePurifierState({ status, iaq, online }, await this.fetchFilters(device));
+    const statusBody = await read('status');
+    if (!statusBody) {
+      return offline();
+    }
+    const status = statusBody.data?.statusInfo?.attributes;
+    if (!['0', '1'].includes(String(status?.[Attr.POWER]))) {
+      throw new CowayError('Missing Coway power status.');
+    }
+    const relative = usesRelativeSensor(device);
+    const air = relative ? undefined : await this.readAirQuality(device);
+    if (air?.online === false) {
+      return offline();
+    }
+    return parsePurifierState({ status, relative, iaq: air?.iaq, online: true }, await this.fetchFilters(device));
   }
 
-  /**
-   * Air quality, which is also where Coway says a device is offline. Any other
-   * failure leaves air quality unknown rather than failing the whole read.
-   */
   private async readAirQuality(device: PurifierDevice): Promise<{ iaq?: IaqInfo; online: boolean }> {
     const url = new URL(`${Endpoint.BASE}/air/devices/${device.deviceSerial}/iaq-info`);
     url.search = new URLSearchParams({ region: REGION }).toString();
@@ -272,6 +296,9 @@ export class CowayClient {
       code?: string; message?: string; header?: { error_code?: string; error_text?: string };
     };
     const code = body.header?.error_code || (body.code !== undefined && body.code !== OK ? body.code : undefined);
+    if (code === DEVICE_OFFLINE) {
+      throw new DeviceOfflineError('Coway reports the device offline (F1014).');
+    }
     if (!res.ok || code) {
       const detail = body.header?.error_text ?? body.message ?? '';
       throw new CowayError(

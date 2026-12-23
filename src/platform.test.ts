@@ -144,6 +144,18 @@ describe('CowayPlatform', () => {
       expect(client.readState).toHaveBeenCalledTimes(2);
     });
 
+  it('allows a full minute after a slow poll completes before reading again', async () => {
+    client.listPurifiers.mockResolvedValue([device('A')]);
+    client.readState.mockImplementationOnce(() => new Promise((resolve) => {
+      setTimeout(() => resolve({ online: false }), 8000);
+    }));
+    start();
+    await vi.advanceTimersByTimeAsync(67_999);
+    expect(client.readState).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.readState).toHaveBeenCalledTimes(2);
+  });
+
   it('skips a poll while the previous one is still running', async () => {
     client.listPurifiers.mockResolvedValue([device('A')]);
     client.readState

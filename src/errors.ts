@@ -9,3 +9,5 @@ export class DeviceAccessError extends CowayError {}
 
 /** Coway's servers are in a maintenance window. */
 export class ServerMaintenanceError extends CowayError {}
+
+export class DeviceOfflineError extends CowayError {}

@@ -48,8 +48,9 @@ one. If you own one of these, please report back.
 - **Filters.** Read from Coway's supplies endpoint. A filter the device never
   reports is simply not published, rather than shown at a reassuring and wrong
   100%, and neither is one Coway marks as not applicable.
-- **Pollutants.** PM10 and PM2.5 appear only once the device reports a reading,
-  for the same reason — a constant `0` would read as pristine air.
+- **Pollutants.** On the 400S, 300S (AP-1515G), Mighty S and C-Mighty, Home
+  shows the purifier's air quality grade. These models measure relative particle
+  levels. Only models reporting concentrations display PM10 or PM2.5 in µg/m³.
 - **Odor filter.** Published automatically when the supplies list includes one (an odor, deodorization or carbon filter).
 - **Panel light.** Coway uses attribute `0007` under two contradictory
   conventions: on the 400S `2` is on, while on the 250S and IconS it is an enum
@@ -87,7 +88,7 @@ exactly like a purifier that had switched itself off.
 
 | Service | Characteristics |
 |---|---|
-| **Air Purifier** | Active, Current/Target Air Purifier State, Rotation Speed, Lock Physical Controls |
+| **Air Purifier** | Active, Current/Target Air Purifier State, Rotation Speed, Lock Physical Controls (except 400S) |
 | **Air Quality Sensor** | Air Quality, PM10 Density, PM2.5 Density *(only on models that report it)* |
 | **Filter Maintenance** ×2–3 | Filter Life Level and Filter Change Indication. Pre-filter and Max2 on all models; a third odor filter on UK/EU models. Each appears only if the device reports it. |
 | **Lightbulb** | The panel light — optional, disabled by default |
@@ -116,13 +117,15 @@ Coway's hardware and HomeKit's model do not line up exactly. Where they diverge:
   named switch per mode, useful as an automation trigger: turning the Night
   switch off steps up to Low, and turning Rapid or Eco off returns to Auto,
   since Coway has no command to leave a mode.
-- **Physical-controls lock.** Some models (the 400S) obey the lock command but
-  never report lock state. There the plugin shows the last value set from
-  HomeKit, so a lock applied on the unit itself is not reflected.
-- **Air quality.** Coway grades 1–4; HomeKit uses 1–5. The mapping skips
-  HomeKit's GOOD so Coway's worst grade still reaches POOR.
-- **Filter life.** Coway reports consumption, HomeKit wants life remaining, so
-  the values are inverted before publishing. Home asks for a change below 10%.
+- **Quiet and Eco.** Auto can run quietly at 25% without activating the Night
+  switch. Choosing Manual from Quiet selects Low. On the 400S and 300S, Eco is
+  automatic and appears as powered on and idle with the fan at 0%.
+- **Physical-controls lock.** The 400S does not support button lock. Upgrading
+  removes any cached lock and particle density characteristics for this model.
+- **Air quality.** Coway grades 1–4 map to HomeKit levels 1, 3, 4 and 5. A missing
+  or zero grade appears as Unknown.
+- **Filter life.** Home shows the percentage remaining and requests a change
+  below 10%.
 
 ## Installation
 
@@ -193,8 +196,12 @@ Purifiers are discovered automatically across every "place" on the account.
 - **Coway is retiring password login.** Legacy sign-ins stop December 23, 2026
   at 15:00 UTC. Existing legacy sessions stop refreshing December 30 at
   15:00 UTC. Earlier plugin versions lose their sessions on restart.
-- **The plugin polls each purifier once a minute.** It checks filter life at
-  most once every 10 minutes.
+- **The plugin waits at least 60 seconds between polls.** It checks connectivity
+  first and skips other reads while offline. Filter life is checked at most
+  once every 10 minutes.
+- **Commands are asynchronous.** Home shows accepted changes immediately, then
+  follows the reported state. If two subsequent online polls cannot confirm a
+  command, Homebridge logs a warning. The plugin does not resend it.
 
 ## Troubleshooting
 

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CowayClient } from './cowayClient.js';
-import { DeviceAccessError, ServerMaintenanceError } from './errors.js';
+import { DeviceAccessError, DeviceOfflineError, ServerMaintenanceError } from './errors.js';
 
 describe('CowayClient requests', () => {
   const device = {
@@ -48,7 +48,7 @@ describe('CowayClient requests', () => {
     const { client } = makeRequestClient();
     const error = await client.readState(device).catch((err) => err);
     expect(error).toBeInstanceOf(DeviceAccessError);
-    expect(error.message).toMatch(/401.*status.*trace-123/);
+    expect(error.message).toMatch(/401.*connection.*trace-123/);
     expect(error.message).not.toContain(device.deviceSerial);
   });
 
@@ -138,24 +138,61 @@ describe('CowayClient requests', () => {
 
 describe('CowayClient JSON API', () => {
   const device = {
-    deviceSerial: 'S1', nickname: 'Bedroom', placeId: 'P1', modelCode: 'M', productModel: 'AP-2015E',
+    deviceSerial: 'S1', nickname: 'Bedroom', placeId: 'P1', modelCode: 'M', productModel: 'AP-1720G',
   };
   const reply = (body: unknown, status = 200) => ({
     ok: status >= 200 && status < 300, status, json: async () => body,
   });
+  const ok = (data: unknown) => ({ code: 'S1000', message: 'OK', data });
   /** Answer each request by the path it asks for. */
   const route = (table: Record<string, unknown>) => vi.fn(async (url: string | URL) => {
     const path = new URL(url).pathname;
+    if (path.endsWith('/connection') && !('/connection' in table)) {
+      return reply(ok({ isConnection: true }));
+    }
     const key = Object.keys(table).find((k) => path.endsWith(k));
     return key ? reply(table[key]) : reply({ code: 'E9000' }, 404);
   });
-  const ok = (data: unknown) => ({ code: 'S1000', message: 'OK', data });
 
   function makeClient() {
     return new CowayClient({ accessToken: async () => 'access' }, async () => {});
   }
 
   afterEach(() => vi.unstubAllGlobals());
+
+  it('checks connection first and skips all other reads while offline', async () => {
+    const fetch = route({ '/connection': ok({ isConnection: false }) });
+    vi.stubGlobal('fetch', fetch);
+    expect((await makeClient().readState(device)).online).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(String(fetch.mock.calls[0][0])).toMatch(/com\/devices\/S1\/connection$/);
+  });
+
+  it('rejects malformed connection data', async () => {
+    vi.stubGlobal('fetch', route({ '/connection': ok({ isConnection: 'false' }) }));
+    await expect(makeClient().readState(device)).rejects.toThrow(/connection/);
+  });
+
+  it.each(['AP-2015E', 'AP-1515G', 'AP-1512HHS', 'AP-1519P'])(
+    'uses status grades without requesting relative particle counts on %s', async (productModel) => {
+      const fetch = route({
+        '/status': ok({ statusInfo: { attributes: { '0001': 1, '000E': '3', '002F': 1 } } }),
+        '/supplies': ok({ suppliesList: [] }),
+      });
+      vi.stubGlobal('fetch', fetch);
+      const s = await makeClient().readState({ ...device, productModel });
+      expect(s).toMatchObject({ aqGrade: 3, pm10: undefined, pm25: undefined });
+      expect(fetch.mock.calls.some(([url]) => String(url).includes('iaq-info'))).toBe(false);
+    });
+
+  it.each([[{ '002F': '2' }, 2], [{ '000E': 0, '002F': 2 }, undefined], [{}, undefined]] as const)(
+    'handles absent and unknown grades %o', async (attrs, grade) => {
+      vi.stubGlobal('fetch', route({
+        '/status': ok({ statusInfo: { attributes: { '0001': 1, ...attrs } } }),
+        '/supplies': ok({ suppliesList: [] }),
+      }));
+      expect((await makeClient().readState({ ...device, productModel: 'AP-2015E' })).aqGrade).toBe(grade);
+    });
 
   it('reads state from the status, iaq-info and supplies endpoints, not the webview', async () => {
     const fetch = route({
@@ -176,7 +213,7 @@ describe('CowayClient JSON API', () => {
 
   it('asks iaq-info for the region', async () => {
     const fetch = route({
-      '/status': ok({ statusInfo: { attributes: {} } }), '/iaq-info': ok({}), '/supplies': ok({ suppliesList: [] }),
+      '/status': ok({ statusInfo: { attributes: { '0001': 1 } } }), '/iaq-info': ok({}), '/supplies': ok({ suppliesList: [] }),
     });
     vi.stubGlobal('fetch', fetch);
     await makeClient().readState(device);
@@ -222,6 +259,23 @@ describe('CowayClient JSON API', () => {
   it('rejects a command Coway answered with a non-success code', async () => {
     vi.stubGlobal('fetch', route({ '/control-status': { code: 'F1020', message: 'No permission' } }));
     await expect(makeClient().control(device, '0007', '2')).rejects.toThrow(/F1020/);
+  });
+
+  it('recognizes a device going offline during control', async () => {
+    vi.stubGlobal('fetch', route({ '/control-status': { code: 'F1014' } }));
+    await expect(makeClient().control(device, '0001', '1')).rejects.toBeInstanceOf(DeviceOfflineError);
+  });
+
+  it('stops when the device drops offline between connection and status', async () => {
+    const fetch = route({ '/status': { code: 'F1014' } });
+    vi.stubGlobal('fetch', fetch);
+    expect((await makeClient().readState(device)).online).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects an empty status instead of confirming power off', async () => {
+    vi.stubGlobal('fetch', route({ '/status': ok({ statusInfo: { attributes: {} } }) }));
+    await expect(makeClient().readState(device)).rejects.toThrow(/power status/);
   });
 
   it('accepts a command Coway answered with S1000', async () => {
