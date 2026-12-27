@@ -2,16 +2,45 @@
 
 Each release is described here first; `npm version` and the release workflow refuse to release a version without its section. Releases before v1.3.0: see the [GitHub releases](https://github.com/sunnierseattle/homebridge-coway-iocare/releases).
 
-## v1.6.0-beta.0 — Sign in with Coway ID
+## v1.6.0-beta.1 — Sign in with Coway ID
 
-- **Action required after updating.** Open Coway Airmega settings and approve
-  Homebridge once on Coway's website using the link or QR code. Without the UI,
-  follow the link and code in the bridge log. Keep codes and links private.
-- Sign-in survives restarts. Sign out in settings to revoke the session. The
-  plugin no longer submits your password. Save settings to remove old credentials
-  from the active configuration, or remove them manually.
-- Purifiers now poll once a minute to follow Coway's guidance. The old polling
-  interval setting is ignored.
+**Action required after updating.** Open **Coway Airmega → Settings** in
+Homebridge and approve it once on Coway's website using the link or QR code.
+Without the settings UI, follow the link and code in the Homebridge log. Keep
+codes and links private.
+
+**Tested on an Airmega 400S** with Coway ID sign-in: status readings, power,
+fan speeds, Auto, Night and the panel light. Other models have not been tested
+with this version. Turning the 400S on also turns its panel light on.
+
+### Changed
+
+- **Coway ID replaces password sign-in.** Sign-in survives restarts, and signing
+  out in settings revokes the session. The plugin no longer submits your
+  password. Save settings to remove old credentials from the active
+  configuration, or remove them manually.
+- **Purifiers are polled once a minute**, following Coway's guidance. The old
+  polling interval setting is ignored.
+- **Unconfirmed commands are reported.** Coway accepts a command before the
+  purifier acts on it. If two later status readings do not show the change,
+  Homebridge logs a warning. The plugin does not resend the command.
+
+### Fixed
+
+- **Offline purifiers are detected with Coway's connection check**, made before
+  every status reading, and show No Response in Home. Coway can take a few
+  minutes to report that a purifier has gone offline.
+- **Auto running quietly no longer looks like Night mode.** It shows as Auto at
+  25%. Switching to Manual from there selects Low.
+- **Eco on the 400S and 300S shows as Auto, on and idle at 0%.** These models
+  enter Eco on their own, so Home offers no Eco switch for them.
+
+### Removed
+
+- **Particle densities on models with a relative sensor** (400S, 300S AP-1515G,
+  Mighty S and C-Mighty). Their readings are not µg/m³. Home shows the air
+  quality grade instead.
+- **The physical-controls lock on the 400S**, which does not support it.
 
 ## v1.5.0 — Coway's official device API
 
