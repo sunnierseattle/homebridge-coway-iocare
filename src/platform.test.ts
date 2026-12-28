@@ -1,7 +1,8 @@
+import * as hap from '@homebridge/hap-nodejs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PurifierDevice } from './cowayClient.js';
-import { makeApi, makeLog } from './homebridge.harness.js';
+import { FakePlatformAccessory, makeApi, makeLog } from './homebridge.harness.js';
 import { CowayPlatform } from './platform.js';
 
 const status = vi.fn();
@@ -25,13 +26,35 @@ const device = (serial: string): PurifierDevice => ({
   deviceSerial: serial, nickname: `Purifier ${serial}`, placeId: 'P', region: 'NUS', modelCode: 'M', productModel: 'AP-2015E',
 });
 
-function start(config: Record<string, unknown> = {}) {
+function start(config: Record<string, unknown> = {}, cached: FakePlatformAccessory[] = []) {
   const api = makeApi();
   const log = makeLog();
-  new CowayPlatform(log as never, { platform: 'CowayAirmega', ...config }, api as never);
+  const platform = new CowayPlatform(log as never, { platform: 'CowayAirmega', ...config }, api as never);
+  cached.forEach((accessory) => platform.configureAccessory(accessory as never));
   api.emit('didFinishLaunching');
   return { api, log };
 }
+
+/** What Homebridge restores from disk: services and last values, but no handlers. */
+function cachedPurifier(serial: string) {
+  const { Service: S, Characteristic: C, uuid } = hap;
+  const accessory = new FakePlatformAccessory(`Purifier ${serial}`, uuid.generate(serial));
+  const purifier = accessory.addService(S.AirPurifier, 'Purifier');
+  purifier.getCharacteristic(C.Active).updateValue(1);
+  const light = accessory.addService(S.Lightbulb, 'Light');
+  const night = accessory.addService(S.Switch, 'Night', 'night');
+  const air = accessory.addService(S.AirQualitySensor, 'Air');
+  const controls = {
+    active: purifier.getCharacteristic(C.Active),
+    target: purifier.getCharacteristic(C.TargetAirPurifierState),
+    speed: purifier.getCharacteristic(C.RotationSpeed),
+    light: light.getCharacteristic(C.On),
+    night: night.getCharacteristic(C.On),
+  };
+  return { accessory, controls, activity: purifier.getCharacteristic(C.CurrentAirPurifierState), air: air.getCharacteristic(C.AirQuality) };
+}
+
+const NO_RESPONSE = hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE;
 
 describe('CowayPlatform', () => {
   beforeEach(() => {
@@ -70,6 +93,49 @@ describe('CowayPlatform', () => {
     expect(log.info.mock.calls.filter(([line]) => line.includes('ABCD'))).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(client.listPurifiers).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells the user to enter the code on the Coway page', async () => {
+    status.mockResolvedValueOnce({ state: 'pending', url: 'https://id.coway.com/approve', code: 'ABCD', retryMs: 5000 });
+    const { log } = start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log.info).toHaveBeenCalledWith(expect.stringMatching(/Open https:\/\/id\.coway\.com\/approve and enter code ABCD/));
+  });
+
+  it.each([
+    ['approval is pending', () => status.mockResolvedValueOnce({ state: 'pending', url: 'u', code: 'C', retryMs: 5000 })],
+    ['sign-in expired', () => status.mockResolvedValueOnce({ state: 'expired' })],
+    ['Coway is unreachable', () => client.listPurifiers.mockRejectedValueOnce(new Error('fetch failed'))],
+  ])('shows No Response for a cached purifier while %s, then recovers', async (_, arrange) => {
+    arrange();
+    client.listPurifiers.mockResolvedValue([device('AA')]);
+    const { accessory, controls, activity, air } = cachedPurifier('AA');
+    start({ exposeLight: true, exposeModeSwitches: true }, [accessory]);
+    await vi.advanceTimersByTimeAsync(0);
+
+    for (const c of [...Object.values(controls), activity, air]) {
+      await expect(c.handleGetRequest()).rejects.toBe(NO_RESPONSE);
+    }
+    for (const c of Object.values(controls)) {
+      await expect(c.handleSetRequest(1)).rejects.toBe(NO_RESPONSE);
+    }
+    expect(client.control).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    for (const c of [...Object.values(controls), activity, air]) {
+      await expect(c.handleGetRequest()).resolves.toBeDefined();
+    }
+    await controls.light.handleSetRequest(true);
+    expect(client.control).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a leftover light alone when the light is not exposed', async () => {
+    status.mockResolvedValue({ state: 'signedOut' });
+    const { accessory, controls } = cachedPurifier('AA');
+    start({}, [accessory]);
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(controls.light.handleGetRequest()).resolves.toBeDefined();
+    await expect(controls.active.handleGetRequest()).rejects.toBe(NO_RESPONSE);
   });
 
   it('waits while signed out and notices UI approval without a restart', async () => {

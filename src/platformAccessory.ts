@@ -31,6 +31,42 @@ const MODE_SWITCHES = [
 ] as const;
 
 /**
+ * Make a cached accessory answer No Response. Covers only characteristics whose
+ * handlers AirmegaAccessory replaces, so nothing stays blocked after sign-in.
+ */
+export function showNoResponse(platform: CowayPlatform, accessory: PlatformAccessory): void {
+  const { Service, Characteristic: C } = platform;
+  const { HapStatusError, HAPStatus } = platform.api.hap;
+  const fail = () => {
+    throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  };
+  const controls = new Map([
+    [Service.AirPurifier.UUID, [C.Active, C.TargetAirPurifierState, C.RotationSpeed, C.LockPhysicalControls]],
+    [Service.Switch.UUID, [C.On]],
+    ...(platform.config.exposeLight ? [[Service.Lightbulb.UUID, [C.On]] as const] : []),
+  ]);
+  const sensors = new Map([
+    [Service.AirPurifier.UUID, [C.CurrentAirPurifierState]],
+    [Service.AirQualitySensor.UUID, [C.AirQuality]],
+  ]);
+  for (const service of accessory.services) {
+    for (const type of controls.get(service.UUID) ?? []) {
+      if (service.testCharacteristic(type)) {
+        service.getCharacteristic(type).onGet(fail).onSet(fail);
+      }
+    }
+    for (const type of sensors.get(service.UUID) ?? []) {
+      if (service.testCharacteristic(type)) {
+        service.getCharacteristic(type).onGet(fail);
+      }
+    }
+    if (service.UUID === Service.AirPurifier.UUID) {
+      service.updateCharacteristic(C.Active, new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE));
+    }
+  }
+}
+
+/**
  * One Airmega, exposed as an air purifier plus its air-quality sensor, whatever
  * filters the model actually reports, and optionally the panel light and the
  * modes HomeKit has no vocabulary for.

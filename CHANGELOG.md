@@ -2,6 +2,20 @@
 
 Each release is described here first; `npm version` and the release workflow refuse to release a version without its section. Releases before v1.3.0: see the [GitHub releases](https://github.com/sunnierseattle/homebridge-coway-iocare/releases).
 
+## v1.6.0-beta.3 — More reliable Coway ID sign-in
+
+If you are updating from 1.5.0, read the v1.6.0-beta.1 notes below first: you
+must approve Homebridge once on Coway's website.
+
+### Fixed
+
+- **Approving Homebridge no longer fails with "The code has expired or the
+  access is invalid" when your browser is already signed in to Coway.** The link
+  and QR code now open Coway's page without the code, and you type it in. If you
+  still see that message, open the link again and re-enter the same code.
+- **Home shows No Response until you sign in.** After updating, the purifier
+  used to show its last saved state, and its controls did nothing.
+
 ## v1.6.0-beta.2 — Region support for Coway ID
 
 If you are updating from 1.5.0, read the v1.6.0-beta.1 notes below first: you

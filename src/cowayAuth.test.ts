@@ -42,7 +42,7 @@ describe('Coway ID device authorization', () => {
     http.mockResolvedValueOnce(reply(challenge));
     const ui = new DeviceFlow(root);
     const status = await auth.status('bridge');
-    expect(status).toMatchObject({ state: 'pending', code: challenge.user_code, url: challenge.verification_uri_complete });
+    expect(status).toMatchObject({ state: 'pending', code: challenge.user_code, url: challenge.verification_uri });
     expect(JSON.stringify(status)).not.toContain(challenge.device_code);
     expect(await ui.status('start')).toEqual(status);
     expect(http).toHaveBeenCalledTimes(1);

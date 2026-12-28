@@ -4,7 +4,7 @@ import type {
 
 import { CowayClient, type PurifierDevice } from './cowayClient.js';
 import { DeviceFlow } from './cowayAuth.js';
-import { AirmegaAccessory } from './platformAccessory.js';
+import { AirmegaAccessory, showNoResponse } from './platformAccessory.js';
 import { MAX_DISCOVERY_RETRY_S, PLATFORM_NAME, PLUGIN_NAME, POLL_INTERVAL_MS } from './settings.js';
 
 interface CowayConfig extends PlatformConfig {
@@ -54,12 +54,14 @@ export class CowayPlatform implements DynamicPlatformPlugin {
     try {
       const status = await this.auth.status(action);
       if (status.state !== 'connected') {
+        this.blockCached();
         for (const accessory of this.managed) {
           accessory.disconnect();
         }
         if (status.state === 'pending') {
           if (this.lastPrompt !== status.code) {
-            this.log.info(`Approve Homebridge at ${status.url} with code ${status.code}. Keep this code private.`);
+            this.log.info(`Open ${status.url} and enter code ${status.code} to approve Homebridge. Keep this code private.`
+              + ' If Coway says the code has expired, open the link again and re-enter it.');
             this.lastPrompt = status.code;
           }
           delay = status.retryMs;
@@ -82,12 +84,21 @@ export class CowayPlatform implements DynamicPlatformPlugin {
         await accessory.refresh();
       }
     } catch (error) {
+      this.blockCached();
       delay = Math.min(POLL_INTERVAL_MS * 2 ** this.discoveryAttempts++, MAX_DISCOVERY_RETRY_S * 1000);
       this.log.error(`Coway sign-in or discovery failed: ${(error as Error).message}. Retrying in ${delay / 1000}s.`);
     } finally {
       if (!this.stopped) {
         this.timer = setTimeout(() => void this.tick(), delay);
       }
+    }
+  }
+
+  /** Until discovery attaches the real handlers, a cached accessory would answer
+   * with its last saved values and accept commands that go nowhere. */
+  private blockCached(): void {
+    if (this.discoveredSession === undefined) {
+      this.accessories.forEach((accessory) => showNoResponse(this, accessory));
     }
   }
 

@@ -14,7 +14,7 @@
   <h2 id="coway-title">Coway ID</h2>
   <p id="message" role="status">Checking sign-in…</p>
   <div id="approval" hidden>
-    <img id="qr" width="140" height="140" alt="Scan to approve Homebridge on Coway’s website">
+    <img id="qr" width="140" height="140" alt="Scan to open Coway’s website, then enter the code">
     <div>
       Your code
       <output id="coway-code"></output>
@@ -31,7 +31,7 @@
   const message = byId('message');
   const descriptions = {
     required: 'Approve Homebridge on Coway’s website to connect your purifiers.',
-    pending: 'Scan this QR code or open Coway ID. Check that the code matches before you approve Homebridge.',
+    pending: 'Open Coway ID or scan the QR code, enter this code, then select Agree. If Coway says the code has expired, open Coway ID again and re-enter it.',
     connected: 'Signed in to Coway. Save your settings to finish setup.',
     signedOut: 'Signed out. Sign in again to reconnect your purifiers.',
     denied: 'Permission was declined. Sign in again to request a new code.',

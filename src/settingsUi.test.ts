@@ -30,6 +30,14 @@ async function openSettings(blocks: Record<string, unknown>[]) {
   return JSON.parse(JSON.stringify(blocks));
 }
 
+describe('Homebridge sign-in instructions', () => {
+  it('asks for the code to be typed in, and says what to do if Coway calls it expired', () => {
+    const pending = script.match(/pending: '(.*)'/)![1];
+    expect(pending).toMatch(/enter (this|the) code/i);
+    expect(pending).toMatch(/expired, open Coway ID again/i);
+  });
+});
+
 describe('Homebridge settings migration', () => {
   it('offers a platform block for fresh installations', async () => {
     expect(await openSettings([])).toEqual([{ platform: 'CowayAirmega', name: 'Coway Airmega' }]);

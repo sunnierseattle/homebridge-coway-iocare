@@ -42,7 +42,9 @@ async function begin(deviceId: string): Promise<Session> {
     scope: 'openid offline_access device', device_id: deviceId, device_name: 'Homebridge Coway',
   }, options());
   const data = await oauth.processDeviceAuthorizationResponse(server, client, res);
-  const url = data.verification_uri_complete ?? data.verification_uri;
+  // Not verification_uri_complete: for a browser already signed in to Coway,
+  // that link skips the page's CSRF cookie, so Agree fails as "expired".
+  const url = data.verification_uri;
   if (new URL(url).origin !== issuer) {
     throw new CowayAuthError('Unexpected Coway verification site.');
   }
