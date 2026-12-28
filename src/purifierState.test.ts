@@ -10,10 +10,11 @@ import {
   lightCommand,
   detectLightConvention,
   commandsFor,
+  commandMatches,
 } from './purifierState.js';
 
 describe('parsePurifierState', () => {
-  // Shaped like a live 400S's /status attributes and iaq-info data (2026-12-13).
+  // A model with concentration readings and a reported lock.
   const base = {
     status: { '0001': 1, '0002': 2, '0003': 0, '0007': 0, '0008': 0, '000A': 2, '0024': 1 },
     iaq: { pmType: 'pm10', iaqValue: 25, iaqGrade: 1, iaqList: [] },
@@ -43,7 +44,6 @@ describe('parsePurifierState', () => {
   });
 
   it('leaves the lock undefined when the model does not report it', () => {
-    // The 400S accepts 0024 but never includes it in its status.
     const status: Record<string, number> = { ...base.status };
     delete status['0024'];
     expect(parsePurifierState({ ...base, status }).buttonLock).toBeUndefined();
@@ -54,6 +54,18 @@ describe('parsePurifierState', () => {
     expect(parsePurifierState({ ...base, status: { ...base.status, '0002': 6 } }).autoMode).toBe(true);
     expect(parsePurifierState({ ...base, status: { ...base.status, '0002': 1 } }).autoMode).toBe(true);
     expect(parsePurifierState({ ...base, status: { ...base.status, '0002': 5 } }).autoMode).toBe(false);
+  });
+
+  it('verifies speed only in Manual and accepts automatic Eco as Auto', () => {
+    const speed = { attribute: '0003', value: '2' };
+    const auto = { attribute: '0002', value: '1' };
+    const reading = (mode: number) => parsePurifierState({
+      ...base, status: { ...base.status, '0002': mode, '0003': 2 },
+    });
+    expect(commandMatches(reading(1), speed)).toBe(false);
+    expect(commandMatches(reading(0), speed)).toBe(true);
+    expect(commandMatches(reading(6), auto)).toBe(true);
+    expect(commandMatches(reading(2), auto)).toBe(false);
   });
 
   it('carries the online flag through', () => {
@@ -83,7 +95,9 @@ describe('parsePurifierState', () => {
 });
 
 describe('speed steps: Sleep, Low, Medium, High', () => {
-  const st = (o: Partial<{ nightMode: boolean; fanSpeed: number }>) => ({ nightMode: false, fanSpeed: 0, ...o });
+  const st = (o: Partial<{ nightMode: boolean; fanSpeed: number }>) => ({
+    isOn: true, nightMode: false, autoMode: false, ecoMode: false, fanSpeed: 0, ...o,
+  });
 
   it('places Sleep below the three fan speeds, as the 400S panel does', () => {
     expect(speedStep(st({ nightMode: true }))).toBe(1);

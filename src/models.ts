@@ -41,3 +41,14 @@ const MODELS: Record<string, ModelProfile> = {
 export function profileFor(productModel: string, productName?: string): ModelProfile | undefined {
   return (productName && BY_NAME[productName.trim().toLowerCase()]) || MODELS[productModel];
 }
+
+type Model = { productModel: string; modelCode: string };
+
+export function is400S(device: Model): boolean {
+  return device.productModel === 'AP-2015E' || ['02DNO', '02EUZ'].includes(device.modelCode);
+}
+
+/** Integration guide §6. These sensors report relative values, not µg/m³. */
+export function usesRelativeSensor(device: Model): boolean {
+  return is400S(device) || ['AP-1515G', 'AP-1512HHS', 'AP-1519P'].includes(device.productModel);
+}

@@ -19,6 +19,7 @@ export function makeApi() {
   const events = new EventEmitter();
   return {
     hap,
+    user: { storagePath: () => '/test/homebridge' },
     on: (event: string, listener: () => void) => events.on(event, listener),
     emit: (event: string) => events.emit(event),
     platformAccessory: FakePlatformAccessory,

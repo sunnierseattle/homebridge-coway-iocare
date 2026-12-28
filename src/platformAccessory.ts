@@ -1,10 +1,11 @@
 import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge';
 
 import type { CowayClient, PurifierDevice } from './cowayClient.js';
-import { profileFor } from './models.js';
+import { is400S, profileFor, usesRelativeSensor } from './models.js';
+import { CowayAuthError, DeviceAccessError, DeviceOfflineError } from './errors.js';
 import type { CowayPlatform } from './platform.js';
 import {
-  commandsFor, detectLightConvention, isLightOn, lightCommand, speedStep, toAirQuality, toRotationSpeed,
+  commandMatches, commandsFor, currentActivity, detectLightConvention, isLightOn, lightCommand, speedStep, toAirQuality, toRotationSpeed,
   type Command, type DeviceCapabilities, type LightConvention, type PurifierState,
 } from './purifierState.js';
 import { Attr, Mode } from './settings.js';
@@ -30,6 +31,42 @@ const MODE_SWITCHES = [
 ] as const;
 
 /**
+ * Make a cached accessory answer No Response. Covers only characteristics whose
+ * handlers AirmegaAccessory replaces, so nothing stays blocked after sign-in.
+ */
+export function showNoResponse(platform: CowayPlatform, accessory: PlatformAccessory): void {
+  const { Service, Characteristic: C } = platform;
+  const { HapStatusError, HAPStatus } = platform.api.hap;
+  const fail = () => {
+    throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  };
+  const controls = new Map([
+    [Service.AirPurifier.UUID, [C.Active, C.TargetAirPurifierState, C.RotationSpeed, C.LockPhysicalControls]],
+    [Service.Switch.UUID, [C.On]],
+    ...(platform.config.exposeLight ? [[Service.Lightbulb.UUID, [C.On]] as const] : []),
+  ]);
+  const sensors = new Map([
+    [Service.AirPurifier.UUID, [C.CurrentAirPurifierState]],
+    [Service.AirQualitySensor.UUID, [C.AirQuality]],
+  ]);
+  for (const service of accessory.services) {
+    for (const type of controls.get(service.UUID) ?? []) {
+      if (service.testCharacteristic(type)) {
+        service.getCharacteristic(type).onGet(fail).onSet(fail);
+      }
+    }
+    for (const type of sensors.get(service.UUID) ?? []) {
+      if (service.testCharacteristic(type)) {
+        service.getCharacteristic(type).onGet(fail);
+      }
+    }
+    if (service.UUID === Service.AirPurifier.UUID) {
+      service.updateCharacteristic(C.Active, new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE));
+    }
+  }
+}
+
+/**
  * One Airmega, exposed as an air purifier plus its air-quality sensor, whatever
  * filters the model actually reports, and optionally the panel light and the
  * modes HomeKit has no vocabulary for.
@@ -46,12 +83,15 @@ export class AirmegaAccessory {
   private readonly modeSwitches = new Map<string, Service>();
 
   private state?: PurifierState;
+  private disconnected = false;
   private lightConvention: LightConvention;
   /** Consecutive failed polls, so a run of them is reported once, not every minute. */
   private failures = 0;
   private pendingSpeed?: PendingSpeed;
   /** Bumped by every command, so a poll that straddles one can be recognised as stale. */
   private commandEpoch = 0;
+  private readonly lastAccepted = new Map<string, number>();
+  private readonly pending = new Map<string, Command & { misses: number }>();
 
   constructor(
     private readonly platform: CowayPlatform,
@@ -77,7 +117,7 @@ export class AirmegaAccessory {
       .onSet((v) => this.send(Attr.POWER, v ? '1' : '0'));
 
     this.purifier.getCharacteristic(Characteristic.CurrentAirPurifierState)
-      .onGet(() => this.read((s) => (s.isOn ? 2 : 0), 0));
+      .onGet(() => this.read(currentActivity, 0));
 
     this.purifier.getCharacteristic(Characteristic.TargetAirPurifierState)
       .onGet(() => this.read((s) => (s.autoMode ? 1 : 0), 1))
@@ -88,7 +128,7 @@ export class AirmegaAccessory {
           // Leaving auto has no direct command; selecting a speed is what puts
           // the unit into manual, so re-assert the current step (Sleep stays
           // Sleep). With no step to keep, use Low: step 0 would mean power off.
-          : this.sendAll(commandsFor.speed(isOn, toRotationSpeed(this.currentStep() || 2)));
+          : this.sendAll(commandsFor.speed(isOn, toRotationSpeed(this.manualStep())));
       });
 
     this.purifier.getCharacteristic(Characteristic.RotationSpeed)
@@ -96,12 +136,27 @@ export class AirmegaAccessory {
       .onGet(() => this.read((s) => toRotationSpeed(speedStep(s)), 0))
       .onSet((v) => this.setSpeed(Number(v)));
 
-    this.purifier.getCharacteristic(Characteristic.LockPhysicalControls)
-      .onGet(() => this.read((s) => (s.buttonLock ? 1 : 0), this.accessory.context.buttonLock ? 1 : 0))
-      .onSet((v) => this.send(Attr.LOCK, v ? '1' : '0'));
+    const lock = Characteristic.LockPhysicalControls;
+    if (is400S(device)) {
+      delete this.accessory.context.buttonLock;
+      if (this.purifier.testCharacteristic(lock)) {
+        this.purifier.removeCharacteristic(this.purifier.getCharacteristic(lock));
+      }
+    } else {
+      this.purifier.getCharacteristic(lock)
+        .onGet(() => this.read((s) => (s.buttonLock ? 1 : 0), this.accessory.context.buttonLock ? 1 : 0))
+        .onSet((v) => this.send(Attr.LOCK, v ? '1' : '0'));
+    }
 
     this.airQuality = this.accessory.getService(Service.AirQualitySensor)
       ?? this.accessory.addService(Service.AirQualitySensor, `${device.nickname} Air Quality`);
+    if (usesRelativeSensor(device)) {
+      for (const density of [Characteristic.PM10Density, Characteristic.PM2_5Density]) {
+        if (this.airQuality.testCharacteristic(density)) {
+          this.airQuality.removeCharacteristic(this.airQuality.getCharacteristic(density));
+        }
+      }
+    }
     this.nameService(this.airQuality, `${device.nickname} Air Quality`);
     this.airQuality.getCharacteristic(Characteristic.AirQuality)
       .onGet(() => this.read((s) => toAirQuality(s.aqGrade), 0));
@@ -134,7 +189,8 @@ export class AirmegaAccessory {
       ? configured
       : reported.light ?? profile?.light ?? 'onOff';
 
-    const supported = reported.modes ?? profile?.modes;
+    const supported = is400S(this.device) || profile?.name === 'Airmega 300S'
+      ? ['night'] : reported.modes ?? profile?.modes;
     // A switch for a mode the device lacks is rejected by Coway and sits at No
     // Response, so offer only its own.
     const offered = this.platform.config.exposeModeSwitches
@@ -151,7 +207,7 @@ export class AirmegaAccessory {
         ?? this.accessory.addService(Service.Switch, `${this.device.nickname} ${m.label}`, m.key);
       this.nameService(svc, `${this.device.nickname} ${m.label}`);
       svc.getCharacteristic(Characteristic.On)
-        .onGet(() => this.read((st) => Boolean(st[m.flag]), false))
+        .onGet(() => this.read((st) => st.isOn && Boolean(st[m.flag]), false))
         .onSet((v) => this.sendAll(v
           ? commandsFor.mode(this.state?.isOn ?? false, m.value)
           // A mode has no "off" command. Leaving Sleep steps up to Low, as the
@@ -195,8 +251,15 @@ export class AirmegaAccessory {
     }
   }
 
+  disconnect(): void {
+    if (!this.disconnected) {
+      this.disconnected = true;
+      this.purifier.updateCharacteristic(this.platform.Characteristic.Active, this.noResponse());
+    }
+  }
+
   private read<T extends CharacteristicValue>(pick: (s: PurifierState) => T, fallback: T): T {
-    if (this.state && !this.state.online) {
+    if (this.disconnected || this.state?.online === false) {
       // The cloud still answers with the purifier's last state; showing it as
       // live would hide that the unit is unplugged or off WiFi.
       throw this.noResponse();
@@ -260,16 +323,36 @@ export class AirmegaAccessory {
     if ((attribute === Attr.POWER && value === '0') || attribute === Attr.MODE) {
       this.cancelPendingSpeed();
     }
-    this.commandEpoch++;
+    if (this.disconnected || this.state?.online === false) {
+      throw this.noResponse();
+    }
+    const epoch = ++this.commandEpoch;
     try {
       await this.client.control(this.device, attribute, value);
     } catch (err) {
+      if (err instanceof DeviceOfflineError) {
+        this.disconnect();
+      }
       // A plain error reaches HAP-NodeJS as an "unhandled error" with a stack
       // trace; a HapStatusError shows the tile as No Response without one.
       this.platform.log.error(`${this.device.nickname}: command failed: ${(err as Error).message}`);
       const { HapStatusError, HAPStatus } = this.platform.api.hap;
       throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
+    // A poll started while the POST was in flight may still contain old data.
+    this.commandEpoch++;
+    // Speed and mode override each other. Independent light and power requests
+    // can complete in either order, even after a newer request was confirmed.
+    const key = attribute === Attr.FAN_SPEED ? Attr.MODE : attribute;
+    if ((this.lastAccepted.get(key) ?? 0) > epoch) {
+      return;
+    }
+    this.lastAccepted.set(key, epoch);
+    if (attribute === Attr.POWER && value === '0' && (this.lastAccepted.get(Attr.MODE) ?? 0) < epoch) {
+      this.lastAccepted.set(Attr.MODE, epoch);
+      this.pending.delete(Attr.MODE);
+    }
+    this.pending.set(key, { attribute, value, misses: 0 });
     if (!this.state) {
       return;
     }
@@ -280,6 +363,7 @@ export class AirmegaAccessory {
     }
     if (attribute === Attr.FAN_SPEED) {
       this.state.fanSpeed = Number(value);
+      this.state.manualMode = true;
       // A speed command takes the unit out of whichever mode it was in.
       this.state.autoMode = false;
       this.state.nightMode = false;
@@ -295,6 +379,7 @@ export class AirmegaAccessory {
       this.accessory.context.buttonLock = this.state.buttonLock;
     }
     if (attribute === Attr.MODE) {
+      this.state.manualMode = false;
       this.state.autoMode = value === Mode.AUTO || value === Mode.ECO;
       this.state.nightMode = value === Mode.NIGHT;
       this.state.rapidMode = value === Mode.RAPID;
@@ -309,6 +394,19 @@ export class AirmegaAccessory {
     this.pushPurifierState(this.state);
   }
 
+  /** Cloud reports can lag by more than a minute. Use only scheduled online
+   * reads, and never repeat a write that a user may have overridden. */
+  private verifyCommands(s: PurifierState): void {
+    for (const [key, command] of this.pending) {
+      if (commandMatches(s, command)) {
+        this.pending.delete(key);
+      } else if (++command.misses >= 2) {
+        this.platform.log.warn(`${this.device.nickname}: unconfirmed command ${command.attribute}=${command.value} after two status reads.`);
+        this.pending.delete(key);
+      }
+    }
+  }
+
   async refresh(): Promise<void> {
     const { Characteristic } = this.platform;
     try {
@@ -320,9 +418,7 @@ export class AirmegaAccessory {
         this.failures = 0;
         return;
       }
-      // Some models (the 400S) obey a lock command but never report lock state.
-      // Hold the last value set, or the toggle snaps back to unlocked every poll.
-      s.buttonLock ??= this.accessory.context.buttonLock ?? false;
+      this.disconnected = false;
       this.state = s;
       if (this.failures >= FAILURES_BEFORE_WARNING) {
         this.platform.log.info(`${this.device.nickname}: Coway is reachable again.`);
@@ -332,6 +428,11 @@ export class AirmegaAccessory {
       if (!s.online) {
         this.purifier.updateCharacteristic(Characteristic.Active, this.noResponse());
         return;
+      }
+
+      this.verifyCommands(s);
+      if (!is400S(this.device)) {
+        s.buttonLock ??= this.accessory.context.buttonLock ?? false;
       }
 
       // Kept on the cached accessory so the next launch starts from it.
@@ -370,6 +471,9 @@ export class AirmegaAccessory {
       this.light?.updateCharacteristic(
         Characteristic.On, isLightOn(s.lightRaw, this.lightConvention));
     } catch (err) {
+      if (err instanceof DeviceAccessError || err instanceof CowayAuthError) {
+        this.disconnect();
+      }
       // One failure is usually a blip; a run of them means the user should know.
       this.failures++;
       const message = `Poll failed for ${this.device.nickname}: ${(err as Error).message}`;
@@ -382,19 +486,22 @@ export class AirmegaAccessory {
     }
   }
 
-  private currentStep(): number {
-    return this.state ? speedStep(this.state) : 0;
+  private manualStep(): number {
+    // Auto Quiet shares the Sleep slider position but Manual must select Low.
+    return this.state?.nightMode ? 1 : Math.max(2, this.state ? speedStep(this.state) : 0);
   }
 
   private pushPurifierState(s: PurifierState): void {
     const { Characteristic } = this.platform;
     this.purifier.updateCharacteristic(Characteristic.Active, s.isOn ? 1 : 0);
-    this.purifier.updateCharacteristic(Characteristic.CurrentAirPurifierState, s.isOn ? 2 : 0);
+    this.purifier.updateCharacteristic(Characteristic.CurrentAirPurifierState, currentActivity(s));
     this.purifier.updateCharacteristic(Characteristic.TargetAirPurifierState, s.autoMode ? 1 : 0);
     this.purifier.updateCharacteristic(Characteristic.RotationSpeed, toRotationSpeed(speedStep(s)));
-    this.purifier.updateCharacteristic(Characteristic.LockPhysicalControls, s.buttonLock ? 1 : 0);
+    if (!is400S(this.device)) {
+      this.purifier.updateCharacteristic(Characteristic.LockPhysicalControls, s.buttonLock ? 1 : 0);
+    }
     for (const m of MODE_SWITCHES) {
-      this.modeSwitches.get(m.key)?.updateCharacteristic(Characteristic.On, Boolean(s[m.flag]));
+      this.modeSwitches.get(m.key)?.updateCharacteristic(Characteristic.On, s.isOn && Boolean(s[m.flag]));
     }
   }
 
