@@ -22,7 +22,7 @@ vi.mock('./cowayClient.js', () => ({ CowayClient: class {
 } }));
 
 const device = (serial: string): PurifierDevice => ({
-  deviceSerial: serial, nickname: `Purifier ${serial}`, placeId: 'P', modelCode: 'M', productModel: 'AP-2015E',
+  deviceSerial: serial, nickname: `Purifier ${serial}`, placeId: 'P', region: 'NUS', modelCode: 'M', productModel: 'AP-2015E',
 });
 
 function start(config: Record<string, unknown> = {}) {

@@ -11,9 +11,10 @@ export const Endpoint = {
   BASE: 'https://iocare.iotsvc.coway.com/api/v1',
 } as const;
 
-/** Coway's region code, sent as a header on every API request (400 F1016 without
- *  it). NUS is North America; EUR and GBR exist but are untested here. */
-export const REGION = 'NUS';
+/** Coway requires a region header on every API request (400 F1016 without it).
+ *  Each place reports its own: NUS (North America), EUR or GBR. This one is for
+ *  requests made before the places are known. */
+export const DEFAULT_REGION = 'NUS';
 
 export const USER_AGENT = PLUGIN_NAME;
 

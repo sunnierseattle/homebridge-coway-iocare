@@ -2,6 +2,19 @@
 
 Each release is described here first; `npm version` and the release workflow refuse to release a version without its section. Releases before v1.3.0: see the [GitHub releases](https://github.com/sunnierseattle/homebridge-coway-iocare/releases).
 
+## v1.6.0-beta.2 — Region support for Coway ID
+
+If you are updating from 1.5.0, read the v1.6.0-beta.1 notes below first: you
+must approve Homebridge once on Coway's website.
+
+### Fixed
+
+- **Accounts in Europe and the UK now send their own region code.** The plugin
+  reads it from your Coway account, so there is nothing to configure. Earlier
+  versions always sent North America's. This has not been tested on an account
+  outside North America, so please report how it works for you.
+- **Commands contain only the fields Coway documents.**
+
 ## v1.6.0-beta.1 — Sign in with Coway ID
 
 **Action required after updating.** Open **Coway Airmega → Settings** in

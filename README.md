@@ -35,7 +35,7 @@ one. If you own one of these, please report back.
 | Airmega 250S (`AP-1719A`, `AP-1720G`) | Full | The panel light uses the inverted convention, which the plugin takes from the model, or detects from the values it sees. Coway's filter endpoint has been unfinished for this model, and the JSON API has no other source of filter life, so filter tiles may not appear. Rapid mode needs `exposeModeSwitches`. |
 | Airmega IconS (`AP-1722B`) | Light is approximate | Same inverted convention as the 250S. Its "half off" light state is reported as on, since HomeKit has only a boolean. |
 | Airmega AP-1512HHS | Full | Eco mode needs `exposeModeSwitches`. |
-| UK / EU models | Untested | Model codes `02FMG` (UK), `02FMF` / `02FWN` (EU). Every request currently uses Coway's US region, and no UK or EU account has tried it. Their third *odor* filter is published automatically when present. |
+| UK / EU models | Untested | Model codes `02FMG` (UK), `02FMF` / `02FWN` (EU). The plugin uses the region Coway reports for your account, but no UK or EU account has tried it. Their third *odor* filter is published automatically when present. |
 
 ### Will not work
 

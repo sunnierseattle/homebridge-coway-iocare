@@ -8,7 +8,7 @@ import {
   Attr,
   Endpoint,
   PURIFIER_CATEGORY,
-  REGION,
+  DEFAULT_REGION,
   REQUEST_TIMEOUT_MS,
   USER_AGENT,
 } from './settings.js';
@@ -17,6 +17,8 @@ export interface PurifierDevice {
   deviceSerial: string;
   nickname: string;
   placeId: string;
+  /** Coway's code for the place's region: NUS, EUR or GBR. */
+  region: string;
   /** Short internal code (e.g. "02EUZ"). */
   modelCode: string;
   /** Marketing model, e.g. "AP-2015E". Shown in HomeKit's accessory details. */
@@ -60,9 +62,9 @@ export class CowayClient {
     private readonly wait = sleep,
   ) {}
 
-  private authHeaders(token: string): Record<string, string> {
+  private authHeaders(token: string, region: string): Record<string, string> {
     return {
-      region: REGION,
+      region,
       'content-type': 'application/json',
       accept: '*/*',
       authorization: `Bearer ${token}`,
@@ -111,8 +113,8 @@ export class CowayClient {
    * A GET returning Coway's `{code, message, data}` envelope, whatever its code.
    * HTTP failures and maintenance throw; other codes are the caller's to read.
    */
-  private async getEnvelope(url: URL | string): Promise<Json> {
-    const res = await this.authedRequest(url, (token) => ({ headers: this.authHeaders(token) }));
+  private async getEnvelope(url: URL | string, region: string): Promise<Json> {
+    const res = await this.authedRequest(url, (token) => ({ headers: this.authHeaders(token, region) }));
     const body = (await res.json().catch(() => ({}))) as Json;
     if (body?.code === MAINTENANCE || (body?.data && 'maintainInfos' in (body.data as object))) {
       throw new ServerMaintenanceError('Coway servers are undergoing maintenance.');
@@ -132,8 +134,8 @@ export class CowayClient {
    * non-success code, so the code is checked too: reading `data` regardless
    * would yield an empty state, which looks like a purifier that turned off.
    */
-  private async getJson(url: URL | string): Promise<Json> {
-    return this.requireSuccess(url, await this.getEnvelope(url));
+  private async getJson(url: URL | string, region: string): Promise<Json> {
+    return this.requireSuccess(url, await this.getEnvelope(url, region));
   }
 
   private requireSuccess(url: URL | string, body: Json): Json {
@@ -145,17 +147,21 @@ export class CowayClient {
   }
 
   // Discovery drives HomeKit accessory removal. Missing data is not a valid empty list.
-  private async listContent(url: URL): Promise<Json[]> {
-    const content = (await this.getJson(url)).data?.content;
+  private async listContent(url: URL, region: string): Promise<Json[]> {
+    const content = (await this.getJson(url, region)).data?.content;
     if (!Array.isArray(content)) {
       throw new CowayError(`Incomplete Coway list for ${url.pathname.split('/').at(-1)}.`);
     }
     return content;
   }
 
-  /** Every purifier across every "place" on the account. */
+  /**
+   * Every purifier across every "place" on the account. The account's region is
+   * unknown until its places are read, and Coway answers these first two calls
+   * whichever region they name, so they carry the default.
+   */
   async listPurifiers(): Promise<PurifierDevice[]> {
-    const info = await this.getJson(`${Endpoint.BASE}/com/my-info`);
+    const info = await this.getJson(`${Endpoint.BASE}/com/my-info`, DEFAULT_REGION);
     const countryCode = (info.data as Json)?.memberInfo?.countryCode;
 
     const placesUrl = new URL(`${Endpoint.BASE}/com/places`);
@@ -166,16 +172,17 @@ export class CowayClient {
       pageSize: '20',
       timezoneId: timeZone(),
     }).toString();
-    const places = await this.listContent(placesUrl);
+    const places = await this.listContent(placesUrl, DEFAULT_REGION);
 
     const found: PurifierDevice[] = [];
     for (const place of places) {
       if (!place.deviceCnt) {
         continue;
       }
+      const region = String(place.region || DEFAULT_REGION);
       const devicesUrl = new URL(`${Endpoint.BASE}/com/places/${place.placeId}/devices`);
       devicesUrl.search = new URLSearchParams({ pageIndex: '0', pageSize: '100' }).toString();
-      const devices = await this.listContent(devicesUrl);
+      const devices = await this.listContent(devicesUrl, region);
 
       for (const d of devices) {
         if (d.categoryName !== PURIFIER_CATEGORY) {
@@ -185,6 +192,7 @@ export class CowayClient {
           deviceSerial: String(d.deviceSerial),
           nickname: String(d.dvcNick),
           placeId: String(d.placeId),
+          region,
           modelCode: String(d.modelCode),
           productModel: String(d.productModel),
         });
@@ -199,7 +207,7 @@ export class CowayClient {
     const offline = () => parsePurifierState({ status: {}, online: false });
     const read = async (path: string) => {
       const url = `${base}/${path}`;
-      const body = await this.getEnvelope(url);
+      const body = await this.getEnvelope(url, device.region);
       return body.code === DEVICE_OFFLINE ? undefined : this.requireSuccess(url, body);
     };
     const connection = await read('connection');
@@ -231,9 +239,9 @@ export class CowayClient {
 
   private async readAirQuality(device: PurifierDevice): Promise<{ iaq?: IaqInfo; online: boolean }> {
     const url = new URL(`${Endpoint.BASE}/air/devices/${device.deviceSerial}/iaq-info`);
-    url.search = new URLSearchParams({ region: REGION }).toString();
+    url.search = new URLSearchParams({ region: device.region }).toString();
     try {
-      const body = await this.getEnvelope(url);
+      const body = await this.getEnvelope(url, device.region);
       if (body.code === DEVICE_OFFLINE) {
         return { online: false };
       }
@@ -262,7 +270,7 @@ export class CowayClient {
     url.search = new URLSearchParams({ membershipYn: 'N', langCd: 'en' }).toString();
 
     try {
-      const body = await this.getJson(url);
+      const body = await this.getJson(url, device.region);
       const list = (body.data?.suppliesList ?? []) as Json[];
       const readings = list
         .filter((f) => typeof f.filterRemain === 'number' && !HIDDEN_SUPPLY.has(String(f.filterRemainStatus)))
@@ -282,10 +290,9 @@ export class CowayClient {
     const url = `${Endpoint.BASE}/com/places/${device.placeId}/devices/${device.deviceSerial}/control-status`;
     const res = await this.authedRequest(url, (token) => ({
       method: 'POST',
-      headers: this.authHeaders(token),
+      headers: this.authHeaders(token, device.region),
       body: JSON.stringify({
         attributes: { [attribute]: value },
-        isMultiControl: false,
         refreshFlag: false,
       }),
     }));

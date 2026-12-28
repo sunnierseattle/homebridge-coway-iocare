@@ -5,7 +5,7 @@ import { DeviceAccessError, DeviceOfflineError, ServerMaintenanceError } from '.
 
 describe('CowayClient requests', () => {
   const device = {
-    deviceSerial: 'S1', nickname: 'Bedroom', placeId: 'P1', modelCode: 'M', productModel: 'AP-2015E',
+    deviceSerial: 'S1', nickname: 'Bedroom', placeId: 'P1', region: 'NUS', modelCode: 'M', productModel: 'AP-2015E',
   };
   const json = (status: number, body: unknown = {}) => ({
     ok: status >= 200 && status < 300, status, json: async () => body,
@@ -138,7 +138,7 @@ describe('CowayClient requests', () => {
 
 describe('CowayClient JSON API', () => {
   const device = {
-    deviceSerial: 'S1', nickname: 'Bedroom', placeId: 'P1', modelCode: 'M', productModel: 'AP-1720G',
+    deviceSerial: 'S1', nickname: 'Bedroom', placeId: 'P1', region: 'NUS', modelCode: 'M', productModel: 'AP-1720G',
   };
   const reply = (body: unknown, status = 200) => ({
     ok: status >= 200 && status < 300, status, json: async () => body,
@@ -276,6 +276,51 @@ describe('CowayClient JSON API', () => {
   it('rejects an empty status instead of confirming power off', async () => {
     vi.stubGlobal('fetch', route({ '/status': ok({ statusInfo: { attributes: {} } }) }));
     await expect(makeClient().readState(device)).rejects.toThrow(/power status/);
+  });
+
+  it('uses the region Coway reports for the purifier\'s place on every device request', async () => {
+    const fetch = route({
+      '/com/my-info': ok({ memberInfo: { countryCode: 'DE' } }),
+      '/com/places': ok({ content: [{ placeId: 'P1', deviceCnt: 1, region: 'EUR' }] }),
+      '/P1/devices': ok({ content: [{
+        categoryName: '청정기', deviceSerial: 'S1', dvcNick: 'Bedroom', placeId: 'P1', modelCode: 'M', productModel: 'AP-1720G',
+      }] }),
+      '/status': ok({ statusInfo: { attributes: { '0001': 1 } } }),
+      '/iaq-info': ok({}), '/supplies': ok({ suppliesList: [] }), '/control-status': ok({}),
+    });
+    vi.stubGlobal('fetch', fetch);
+    const client = makeClient();
+    const [found] = await client.listPurifiers();
+    expect(found.region).toBe('EUR');
+    fetch.mockClear();
+
+    await client.readState(found);
+    await client.control(found, '0001', '1');
+
+    const calls = fetch.mock.calls as unknown as [string, RequestInit][];
+    expect(calls.map(([u]) => new URL(u).pathname.split('/').at(-1)))
+      .toEqual(['connection', 'status', 'iaq-info', 'supplies', 'control-status']);
+    for (const [, init] of calls) {
+      expect((init.headers as Record<string, string>).region).toBe('EUR');
+    }
+    expect(new URL(calls[2][0]).searchParams.get('region')).toBe('EUR');
+  });
+
+  it('falls back to North America when a place reports no region', async () => {
+    vi.stubGlobal('fetch', route({
+      '/com/my-info': ok({ memberInfo: { countryCode: 'US' } }),
+      '/com/places': ok({ content: [{ placeId: 'P1', deviceCnt: 1 }] }),
+      '/P1/devices': ok({ content: [{ categoryName: '청정기', deviceSerial: 'S1', placeId: 'P1' }] }),
+    }));
+    expect((await makeClient().listPurifiers())[0].region).toBe('NUS');
+  });
+
+  it('sends only the control fields Coway documents', async () => {
+    const fetch = route({ '/control-status': ok({}) });
+    vi.stubGlobal('fetch', fetch);
+    await makeClient().control(device, '0001', '1');
+    const [, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({ refreshFlag: false, attributes: { '0001': '1' } });
   });
 
   it('accepts a command Coway answered with S1000', async () => {
