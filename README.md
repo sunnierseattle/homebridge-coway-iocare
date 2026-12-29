@@ -1,5 +1,6 @@
 # homebridge-coway-iocare
 
+[![certified-by-homebridge](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/homebridge/plugins/latest/assets/badges/homebridge-coway-iocare.json&style=flat)](https://github.com/homebridge/plugins/wiki/Certified-by-Homebridge)
 [![npm version](https://img.shields.io/npm/v/homebridge-coway-iocare.svg)](https://www.npmjs.com/package/homebridge-coway-iocare)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
