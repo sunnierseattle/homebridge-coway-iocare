@@ -14,11 +14,12 @@
   <h2 id="coway-title">Coway ID</h2>
   <p id="message" role="status">Checking sign-in…</p>
   <div id="approval" hidden>
-    <img id="qr" width="140" height="140" alt="Scan to open Coway’s website, then enter the code">
+    <img id="qr" width="140" height="140" alt="Scan to approve on Coway’s website">
     <div>
       Your code
       <output id="coway-code"></output>
       <a id="approve" class="btn primary" target="_blank" rel="noopener noreferrer">Open Coway ID &#8599;</a>
+      <p class="mt-2 mb-0">Link not working? <a id="approve-plain" target="_blank" rel="noopener noreferrer">Enter the code yourself</a>.</p>
     </div>
   </div>
   <button id="action" type="button" class="btn primary" hidden>Sign in</button>
@@ -31,7 +32,7 @@
   const message = byId('message');
   const descriptions = {
     required: 'Approve Homebridge on Coway’s website to connect your purifiers.',
-    pending: 'Open Coway ID or scan the QR code, enter this code, then select Agree. If Coway says the code has expired, open Coway ID again and re-enter it.',
+    pending: 'Open Coway ID or scan the QR code, check that the code matches, then select Agree.',
     connected: 'Signed in to Coway. Save your settings to finish setup.',
     signedOut: 'Signed out. Sign in again to reconnect your purifiers.',
     denied: 'Permission was declined. Sign in again to request a new code.',
@@ -53,10 +54,12 @@
       byId('qr').src = result.qr;
       byId('coway-code').textContent = result.code;
       byId('approve').href = result.url;
+      byId('approve-plain').href = result.plainUrl;
       setTimeout(() => request('check'), result.retryMs);
       return;
     }
     byId('approve').removeAttribute('href');
+    byId('approve-plain').removeAttribute('href');
     byId('qr').removeAttribute('src');
     byId('coway-code').textContent = '';
     const signOut = connected || failedLogout;

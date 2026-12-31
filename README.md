@@ -148,15 +148,15 @@ or `npm install -g homebridge-coway-iocare@latest`, then restart Homebridge.
 1. Open **Plugins → Coway Airmega → Settings** in Homebridge. Select **Sign in**
    if you don't already see a code.
 2. Select **Open Coway ID** or scan the QR code. Sign in at `id.coway.com` if
-   asked, enter the code shown in Homebridge, and select **Agree**. If Coway
-   says the code has expired, open Coway ID again and re-enter the same code.
+   asked, check that the code matches the one in Homebridge, and select
+   **Agree**. If the link doesn't work, select **Enter the code yourself**.
    Keep the settings open until you see **Signed in**.
 3. Save the settings. This removes the old login fields from the active plugin
    configuration. Restart the bridge if Homebridge asks you to. Existing
    HomeKit accessories keep their identifiers.
 
 Without the UI, use the configuration below and start Homebridge. Open the
-Coway link in the bridge log and enter the displayed code. If the code
+Coway link in the bridge log and check that the code matches. If the code
 expires after 10 minutes, restart the bridge to request another one. Remove any old
 `username`, `password` and `skipPasswordChange` entries from manual configs.
 Keep approval codes and links out of shared logs.
@@ -225,10 +225,9 @@ repeats, open an issue and include the code and path from the log.
 reports filter life directly; if you have already replaced them, reset the
 counter in the IoCare app.
 
-**Coway says "The code has expired or the access is invalid".** Coway's page
-also shows this when the browser is missing a security cookie, even if the code
-is still valid. Open the Coway link again and re-enter the code. Codes last 10
-minutes.
+**Coway says "The code has expired or the access is invalid".** Codes last
+10 minutes. If yours is newer than that, select **Enter the code yourself** in
+the plugin settings, or open the second link in the bridge log, and type the code.
 
 **The purifier shows No Response after updating.** Homebridge is not signed in
 to Coway yet. [Sign in with Coway ID](#sign-in-with-coway-id).

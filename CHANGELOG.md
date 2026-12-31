@@ -2,6 +2,21 @@
 
 Each release is described here first; `npm version` and the release workflow refuse to release a version without its section. Releases before v1.3.0: see the [GitHub releases](https://github.com/sunnierseattle/homebridge-coway-iocare/releases).
 
+## v1.6.1 — Approve Coway ID without typing the code
+
+If you are updating from 1.5.0 or earlier, read the v1.6.0 notes below first:
+you must approve Homebridge once on Coway's website. If you are already signed
+in, you stay signed in.
+
+### Changed
+
+- **The Coway ID link and QR code now fill in the code for you.** Check that it
+  matches the one in Homebridge, then select **Agree**. Version 1.6.0 asked you
+  to type it because Coway's page rejected the filled-in link in some browsers.
+  Coway has since fixed that.
+- **A plain link is still there as a fallback**, in the settings and the
+  Homebridge log, if you need to type the code yourself.
+
 ## v1.6.0 — Sign in with Coway ID
 
 **Update before December 30, 2026, 15:00 UTC (7 AM Pacific).** Coway is retiring

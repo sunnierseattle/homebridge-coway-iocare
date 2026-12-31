@@ -60,8 +60,8 @@ export class CowayPlatform implements DynamicPlatformPlugin {
         }
         if (status.state === 'pending') {
           if (this.lastPrompt !== status.code) {
-            this.log.info(`Open ${status.url} and enter code ${status.code} to approve Homebridge. Keep this code private.`
-              + ' If Coway says the code has expired, open the link again and re-enter it.');
+            this.log.info(`Open ${status.url} to approve Homebridge. Keep this link and code private.`
+              + ` If that link doesn't work, open ${status.plainUrl} and enter code ${status.code}.`);
             this.lastPrompt = status.code;
           }
           delay = status.retryMs;
