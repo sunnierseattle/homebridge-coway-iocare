@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -42,7 +42,10 @@ describe('Coway ID device authorization', () => {
     http.mockResolvedValueOnce(reply(challenge));
     const ui = new DeviceFlow(root);
     const status = await auth.status('bridge');
-    expect(status).toMatchObject({ state: 'pending', code: challenge.user_code, url: challenge.verification_uri });
+    expect(status).toMatchObject({
+      state: 'pending', code: challenge.user_code,
+      url: challenge.verification_uri_complete, plainUrl: challenge.verification_uri,
+    });
     expect(JSON.stringify(status)).not.toContain(challenge.device_code);
     expect(await ui.status('start')).toEqual(status);
     expect(http).toHaveBeenCalledTimes(1);
@@ -62,6 +65,29 @@ describe('Coway ID device authorization', () => {
     expect(await ui.status()).toEqual({ state: 'connected' });
     expect(await auth.accessToken()).toBe('access');
     expect(http.mock.calls[1][1].body.get('device_code')).toBe(challenge.device_code);
+  });
+
+  it('uses the plain link when Coway sends no filled-in one', async () => {
+    http.mockResolvedValueOnce(reply({ ...challenge, verification_uri_complete: undefined }));
+    expect(await auth.status('start')).toMatchObject({ url: challenge.verification_uri, plainUrl: challenge.verification_uri });
+  });
+
+  it('keeps a code requested by 1.6.0, which saved only the plain link', async () => {
+    http.mockResolvedValueOnce(reply(challenge));
+    await auth.status('start');
+    const file = join(root, PLUGIN_NAME, 'session.json');
+    const saved = JSON.parse(await readFile(file, 'utf8'));
+    saved.grant.url = challenge.verification_uri;
+    delete saved.grant.plainUrl;
+    await writeFile(file, JSON.stringify(saved));
+    expect(await auth.status()).toMatchObject({
+      code: challenge.user_code, url: challenge.verification_uri, plainUrl: challenge.verification_uri,
+    });
+  });
+
+  it.each(['verification_uri', 'verification_uri_complete'])('rejects a %s on another site', async (field) => {
+    http.mockResolvedValueOnce(reply({ ...challenge, [field]: 'https://example.com/approve' }));
+    await expect(auth.status('start')).rejects.toThrow(/verification site/i);
   });
 
   it('keeps a private, durable session and coalesces concurrent refresh across instances', async () => {

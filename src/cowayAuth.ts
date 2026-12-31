@@ -20,9 +20,9 @@ const options = () => ({ signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
 
 type Idle = 'required' | 'denied' | 'expired' | 'signedOut';
 type Tokens = { accessToken: string; refreshToken: string; expiresAt: number };
-type Challenge = { deviceCode: string; code: string; url: string; expiresAt: number; intervalMs: number; nextPoll: number };
+type Challenge = { deviceCode: string; code: string; url: string; plainUrl?: string; expiresAt: number; intervalMs: number; nextPoll: number };
 type Session = { deviceId: string } & ({ state: Idle } | { state: 'pending'; grant: Challenge } | { state: 'connected'; sessionId: string; tokens: Tokens });
-type Waiting = { state: Idle } | { state: 'pending'; code: string; url: string; retryMs: number };
+type Waiting = { state: Idle } | { state: 'pending'; code: string; url: string; plainUrl: string; retryMs: number };
 type SignInStatus = Waiting | { state: 'connected' };
 type BridgeStatus = Waiting | { state: 'connected'; sessionId: string };
 
@@ -42,17 +42,18 @@ async function begin(deviceId: string): Promise<Session> {
     scope: 'openid offline_access device', device_id: deviceId, device_name: 'Homebridge Coway',
   }, options());
   const data = await oauth.processDeviceAuthorizationResponse(server, client, res);
-  // Not verification_uri_complete: for a browser already signed in to Coway,
-  // that link skips the page's CSRF cookie, so Agree fails as "expired".
-  const url = data.verification_uri;
-  if (new URL(url).origin !== issuer) {
+  // Until late December 2026, Agree failed as "expired" on the filled-in link
+  // in a browser already signed in to Coway. The plain link is the fallback.
+  const plainUrl = data.verification_uri;
+  const url = data.verification_uri_complete ?? plainUrl;
+  if ([url, plainUrl].some((link) => new URL(link).origin !== issuer)) {
     throw new CowayAuthError('Unexpected Coway verification site.');
   }
   const intervalMs = (data.interval ?? 5) * 1000;
   return {
     state: 'pending', deviceId,
     grant: {
-      deviceCode: data.device_code, code: data.user_code, url,
+      deviceCode: data.device_code, code: data.user_code, url, plainUrl,
       expiresAt: Date.now() + data.expires_in * 1000, intervalMs, nextPoll: Date.now() + intervalMs,
     },
   };
@@ -144,8 +145,9 @@ export class DeviceFlow {
     if (session.state !== 'pending') {
       return { state: session.state };
     }
-    const { code, url, nextPoll, expiresAt } = session.grant;
-    return { state: 'pending', code, url, retryMs: Math.max(250, Math.min(nextPoll, expiresAt) - Date.now()) };
+    // 1.6.0 saved only the plain link, as url.
+    const { code, url, plainUrl = url, nextPoll, expiresAt } = session.grant;
+    return { state: 'pending', code, url, plainUrl, retryMs: Math.max(250, Math.min(nextPoll, expiresAt) - Date.now()) };
   }
 
   async accessToken(rejected?: string, sessionId?: string): Promise<string> {

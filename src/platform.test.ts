@@ -95,11 +95,15 @@ describe('CowayPlatform', () => {
     expect(client.listPurifiers).toHaveBeenCalledTimes(1);
   });
 
-  it('tells the user to enter the code on the Coway page', async () => {
-    status.mockResolvedValueOnce({ state: 'pending', url: 'https://id.coway.com/approve', code: 'ABCD', retryMs: 5000 });
+  it('logs the filled-in link, with the plain link and code as a fallback', async () => {
+    status.mockResolvedValueOnce({
+      state: 'pending', url: 'https://id.coway.com/approve?user_code=ABCD', plainUrl: 'https://id.coway.com/approve',
+      code: 'ABCD', retryMs: 5000,
+    });
     const { log } = start();
     await vi.advanceTimersByTimeAsync(0);
-    expect(log.info).toHaveBeenCalledWith(expect.stringMatching(/Open https:\/\/id\.coway\.com\/approve and enter code ABCD/));
+    expect(log.info).toHaveBeenCalledWith(expect.stringMatching(
+      /Open https:\/\/id\.coway\.com\/approve\?user_code=ABCD .*open https:\/\/id\.coway\.com\/approve and enter code ABCD/));
   });
 
   it.each([
